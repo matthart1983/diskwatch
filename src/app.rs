@@ -325,13 +325,14 @@ impl App {
     }
 
     fn with_options(opts: Options) -> Self {
-        let devices = collect::devices::collect();
+        let mut devices = collect::devices::collect();
         let filesystems = collect::filesystems::collect();
         let volumes = collect::volumes::collect();
         let io = collect::IoCollector::new();
         let mut smart = collect::SmartCollector::new();
         smart.set_interval(Duration::from_secs(opts.smart_interval_secs));
         smart.refresh_if_due(&devices);
+        smart.fill_verdicts(&mut devices);
         let root_refs: Vec<&std::path::Path> =
             opts.watch_roots.iter().map(|p| p.as_path()).collect();
         // Install watches off the startup path: a recursive watch of $HOME
@@ -430,6 +431,7 @@ impl App {
         } else {
             self.smart.refresh_if_due(&self.devices);
         }
+        self.smart.fill_verdicts(&mut self.devices);
 
         // Recompute insights each tick — pure functions over current
         // state, so this is cheap.
