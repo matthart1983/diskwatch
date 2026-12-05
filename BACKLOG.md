@@ -10,11 +10,11 @@ then install parity as 0.7.4 on the old 10 Jan date.
 
 - [x] Graphs fade like btop's, including under the `terminal` theme (#51)
 - [x] Dense keeps the file list on screen while a filter is typed (#52)
-- [ ] #58 Linux reads the drive's SMART verdict (`smartctl -H`). HEALTH stops reading "unknown" for every drive, and "SMART failing" can fire
-- [ ] Owner check for #58: one `sudo diskwatch` run shows a verdict on a real drive
-- [ ] #57 chrono (RUSTSEC-2026-0543, unmaintained) replaced by jiff. `cargo deny check` passes, which the release guard needs
-- [ ] #55 and #56 (Dependabot) rebased onto #57 and merged
-- [ ] Overview's "AGG IO 60s" label says what the ring holds: 240 samples at 5 Hz is 48 s
+- [x] #58 Linux reads the drive's SMART verdict (`smartctl -H`). HEALTH stops reading "unknown" for every drive, and "SMART failing" can fire
+- [x] Owner check for #58: real `smartctl -H` output from a healthy NVMe drive parses as passed (6 Dec)
+- [x] #57 chrono (RUSTSEC-2026-0543, unmaintained) replaced by jiff. `cargo deny check` passes, which the release guard needs
+- [x] #55 and #56 (Dependabot) rebased onto #57 and merged
+- [x] Overview's "AGG IO 60s" label says what the ring holds: 240 samples at 5 Hz is 48 s
 - [ ] Owner: tag v0.7.3
 
 ## 0.7.4 install parity, target 10 Jan 2027

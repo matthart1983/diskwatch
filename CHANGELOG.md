@@ -5,6 +5,8 @@ Changes from 0.7.1 on. Earlier releases are on the
 
 ## [Unreleased]
 
+## [0.7.3] - 2026-12-06
+
 ### SMART
 
 - On Linux, diskwatch now reads each drive's own health verdict
@@ -36,10 +38,21 @@ Changes from 0.7.1 on. Earlier releases are on the
   as the dense view's always have, so they hold twice the history. Lite's
   axis label says how far back that is.
 
+### Overview
+
+- The AGG IO chart's label said 60s. It now says how far back the chart
+  reaches, which is 48s at most and less on a narrow terminal.
+
 ### Dense
 
 - While you type a filter, the file list narrows under the prompt. It used
   to go blank until Enter, while the border still counted the matches.
+
+### Dependencies
+
+- jiff replaces chrono, which was flagged unmaintained
+  ([RUSTSEC-2026-0543](https://rustsec.org/advisories/RUSTSEC-2026-0543)).
+- clap and anyhow updated.
 
 ## [0.7.2] - 2026-11-14
 
