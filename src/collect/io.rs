@@ -58,7 +58,7 @@ const GRAPH_RING_LEN: usize = 1200;
 /// Sparkline ring length — 240 samples at 5Hz = 48s of throughput.
 /// Large enough that on a 130-wide terminal the visible window already
 /// has real samples once the ring is warm.
-const RING_LEN: usize = 240;
+pub const RING_LEN: usize = 240;
 
 /// Host-wide 1 Hz ring length, in seconds of history.
 ///

@@ -405,12 +405,20 @@ fn draw_devices_summary(f: &mut Frame, area: Rect, app: &App) {
     }
 }
 
+/// Seconds of history the AGG IO chart spans at `columns` wide. It is sized
+/// by whichever runs out first, the chart's sample slots or the 5 Hz ring.
+fn agg_io_span_secs(columns: u16, samples_per_column: usize) -> usize {
+    (columns as usize * samples_per_column).min(crate::collect::io::RING_LEN) / 5
+}
+
 fn draw_io_sparkline(f: &mut Frame, area: Rect, app: &App) {
+    // Borders plus a one-column margin on each side of the chart.
+    let span = agg_io_span_secs(area.width.saturating_sub(4), graph::samples_per_column());
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(p::faint()).bg(p::bg()))
         .title(Span::styled(
-            " AGG IO  60s ",
+            format!(" AGG IO  {span}s "),
             Style::default().fg(p::cyan()).add_modifier(Modifier::BOLD),
         ))
         .style(Style::default().bg(p::bg()));
@@ -715,6 +723,21 @@ fn draw_capacity_bar(f: &mut Frame, area: Rect, app: &App) {
                 height: 1,
             },
         );
+    }
+}
+
+#[cfg(test)]
+mod agg_io_tests {
+    use super::agg_io_span_secs;
+
+    #[test]
+    fn the_label_says_how_far_back_the_chart_reaches() {
+        // Wide: the ring is the limit, 240 samples at 5 Hz.
+        assert_eq!(agg_io_span_secs(200, 2), 48);
+        assert_eq!(agg_io_span_secs(500, 1), 48);
+        // Narrow: the chart is.
+        assert_eq!(agg_io_span_secs(50, 2), 20);
+        assert_eq!(agg_io_span_secs(50, 1), 10);
     }
 }
 
