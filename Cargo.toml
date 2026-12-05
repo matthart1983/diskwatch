@@ -27,7 +27,6 @@ crossterm = "0.28"
 sysinfo = "0.32"
 clap = { version = "4", features = ["derive"] }
 anyhow = "1"
-chrono = "0.4"
 serde_json = "1"
 # FSEvents-backed file watcher on macOS (kFSEventStreamCreateFlagFileEvents
 # is enabled by default in notify 6+), inotify on Linux. We use the raw
@@ -37,6 +36,7 @@ libc = "0.2"
 # Column clamping in the Lite view has to be display-width aware, not
 # byte- or char-aware: a CJK filename shears every column to its right.
 unicode-width = "0.2"
+jiff = "1.1"
 
 # The static Linux builds only. Under a Hot Files event flood their musl
 # allocator kept what it freed: v0.7.1 reached 912 MB and was still growing a
