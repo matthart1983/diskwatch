@@ -1,4 +1,4 @@
-use chrono::Local;
+use jiff::ZonedDateTime;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
@@ -48,7 +48,7 @@ pub fn draw_header(f: &mut Frame, area: Rect, host: &HostInfo, live: LiveState) 
         LiveState::Live => ("LIVE", p::green()),
         LiveState::Paused => ("PAUSE", p::yellow()),
     };
-    let ts = Local::now().format("%H:%M:%S").to_string();
+    let ts = ZonedDateTime::now().strftime("%H:%M:%S").to_string();
     let right_text = format!("\u{25cf} {}  {}", label, ts);
     let right_w = right_text.chars().count() as u16 + 1;
     let right = vec![Span::styled(
