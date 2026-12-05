@@ -5,6 +5,16 @@ Changes from 0.7.1 on. Earlier releases are on the
 
 ## [Unreleased]
 
+### SMART
+
+- On Linux, diskwatch now reads each drive's own health verdict
+  (`smartctl -H`). It never asked before, so HEALTH read "unknown" for
+  every drive, the SMART column never said verified or failing, and the
+  "Drive reporting SMART failure" insight could not fire. It needs
+  smartctl and root, like the rest of SMART on Linux, and a sleeping disk
+  is still left asleep. On macOS a failing verdict from smartctl now
+  overrides diskutil's.
+
 ### Graphs
 
 - Graphs fade the way btop's do, and netwatch's: each part of a chart is

@@ -35,7 +35,7 @@ Falls back to a compact screen below 104×32, keeping the mirror and the percent
 | 3 | Volumes | APFS containers + roles; mdraid members, `[UUUU]` state, resync progress; ZFS pools, vdevs and member health; LVM volume groups with their LVs (thin pool and snapshot usage, RAID sync, health) and PVs | `lvs`, `vgs`, `pvs`, `mdadm --detail`, `diskutil apfs list`, `zpool list -v` |
 | 4 | FS | mounts with usage bars, thresholds, system/user/removable | `df -h`, `df -i`, `mount`, `findmnt` |
 | 5 | IO | per-device throughput, 48s sparkline, p50/p99 read and write | `iostat -x 1` |
-| 6 | SMART | full NVMe/ATA attribute tables when `smartctl` is present | `smartctl -A`, `nvme smart-log` |
+| 6 | SMART | full NVMe/ATA attribute tables when `smartctl` is present | `smartctl -H -A`, `nvme smart-log` |
 | 7 | Hot Files | paths by event rate (FSEvents / inotify), with the process holding each one | `fatrace`, `fs_usage`, `lsof` |
 | 8 | Insights | capacity, SMART, wear, temperature, latency and hot-file anomalies; LVM VGs missing a PV, unhealthy LVs, thin pools and snapshots filling | — |
 

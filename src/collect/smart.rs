@@ -1,14 +1,14 @@
 //! SMART attribute collector via the `smartctl` binary.
 //!
 //! If `smartctl` is on PATH (`brew install smartmontools` on macOS),
-//! `smartctl -A --json <device>` returns NVMe SMART data as JSON. We
-//! parse the headline fields: temperature, power-on hours, power cycles,
-//! and the NVMe-specific data points (percentage_used, available_spare,
-//! data_units_*).
+//! `smartctl -H -A --json <device>` returns SMART data as JSON. We parse
+//! the drive's own health verdict and the headline fields: temperature,
+//! power-on hours, power cycles, and the NVMe-specific data points
+//! (percentage_used, available_spare, data_units_*).
 //!
-//! When smartctl is absent the tab falls back to whatever each platform
-//! exposes through cheaper paths (diskutil "SMART Status: Verified" on
-//! macOS, already wired into `DeviceTick.smart_ok`).
+//! The verdict is the only source of `DeviceTick.smart_ok` on Linux
+//! ([`SmartCollector::fill_verdicts`]). macOS also has diskutil's "SMART
+//! Status: Verified", which needs neither smartctl nor root.
 
 use std::collections::HashMap;
 use std::process::Command;
@@ -20,6 +20,10 @@ pub struct SmartTick {
     /// SMART panel that looks up its tick by key.
     #[allow(dead_code)]
     pub device: String,
+    /// The drive's own overall verdict (`smartctl -H`): `Some(false)` is a
+    /// drive saying it is failing. `None` when smartctl couldn't ask, or
+    /// the device doesn't answer (USB bridges, SMART switched off).
+    pub passed: Option<bool>,
     pub temperature_c: Option<i16>,
     pub power_on_hours: Option<u64>,
     pub power_cycles: Option<u64>,
@@ -148,6 +152,21 @@ impl SmartCollector {
         self.poll(devices);
     }
 
+    /// Copy each drive's verdict into `DeviceTick.smart_ok`, which every
+    /// view reads. A failing verdict always wins. A passing one only fills
+    /// a gap, so it can't overrule a platform source that said otherwise.
+    /// Devices are re-collected without a verdict on Linux, so this runs
+    /// after every refresh.
+    pub fn fill_verdicts(&self, devices: &mut [crate::collect::DeviceTick]) {
+        for d in devices {
+            match self.by_device.get(&d.name).and_then(|t| t.passed) {
+                Some(false) => d.smart_ok = Some(false),
+                Some(true) if d.smart_ok.is_none() => d.smart_ok = Some(true),
+                _ => {}
+            }
+        }
+    }
+
     fn poll(&mut self, devices: &[crate::collect::DeviceTick]) {
         self.last_refresh = Instant::now();
         self.last_refresh_at = Some(self.last_refresh);
@@ -195,7 +214,7 @@ fn query_device(name: &str) -> Poll {
     // Scrutiny #157. ATA and SCSI only; NVMe ignores it.
     let standby = format!("standby,{STANDBY_EXIT}");
     match Command::new("smartctl")
-        .args(["-n", &standby, "-A", "--json", &dev])
+        .args(["-n", &standby, "-H", "-A", "--json", &dev])
         .output()
     {
         Ok(out) => classify(name, out.status.code(), &out.stdout),
@@ -230,11 +249,16 @@ fn refused(v: &serde_json::Value) -> bool {
     })
 }
 
-/// Pull the headline fields out of `smartctl -A --json` output.
+/// Pull the verdict and headline fields out of `smartctl -H -A --json`
+/// output.
 fn parse_smartctl(name: &str, v: &serde_json::Value) -> SmartTick {
     let mut tick = SmartTick {
         device: name.to_string(),
         needs_root: refused(v),
+        // Present only when the drive answered the health query. A failing
+        // drive also sets bit 3 of the exit status; the JSON is the same
+        // fact and doesn't collide with the standby status.
+        passed: v.pointer("/smart_status/passed").and_then(|x| x.as_bool()),
         ..Default::default()
     };
 
@@ -467,5 +491,90 @@ mod tests {
             r#"{"smartctl": {"messages": [{"string": "/dev/zram0: Unable to detect device type", "severity": "error"}], "exit_status": 1}}"#,
         );
         assert!(!t.needs_root);
+    }
+
+    /// What `-H` adds to the output, on a healthy NVMe drive and on an ATA
+    /// drive that says it is failing (smartctl 7.5).
+    const PASSED: &str = r#"{
+  "smartctl": { "version": [7, 5], "exit_status": 0 },
+  "smart_status": { "passed": true, "nvme": { "value": 0 } },
+  "temperature": { "current": 41 }
+}"#;
+    const FAILING: &str = r#"{
+  "smartctl": { "version": [7, 5], "exit_status": 8 },
+  "smart_status": { "passed": false },
+  "temperature": { "current": 38 }
+}"#;
+
+    fn device(name: &str, smart_ok: Option<bool>) -> crate::collect::DeviceTick {
+        crate::collect::DeviceTick {
+            name: name.into(),
+            kind: crate::collect::devices::DeviceKind::Nvme,
+            model: String::new(),
+            bus: String::new(),
+            size_bytes: 0,
+            used_bytes: 0,
+            is_removable: false,
+            firmware: None,
+            serial: None,
+            smart_ok,
+            idle: false,
+        }
+    }
+
+    fn collector_with(name: &str, text: &str) -> SmartCollector {
+        let mut c = SmartCollector::new();
+        // Exit 8 is "disk failing", which must still be read, not dropped.
+        let status = if text == FAILING { 8 } else { 0 };
+        c.apply(name, classify(name, Some(status), text.as_bytes()));
+        c
+    }
+
+    #[test]
+    fn the_health_verdict_is_read_and_absent_when_the_drive_was_not_asked() {
+        assert_eq!(parse(PASSED).passed, Some(true));
+        assert_eq!(parse(FAILING).passed, Some(false));
+        // No root, and a query without the verdict: unknown, never healthy.
+        assert_eq!(parse(REFUSED).passed, None);
+        assert_eq!(parse(NVME).passed, None);
+    }
+
+    #[test]
+    fn a_verdict_reaches_the_device_every_view_reads() {
+        // Linux collects devices with no verdict, so HEALTH read "unknown"
+        // for every drive and "SMART failing" could never fire.
+        let mut devs = vec![device("nvme0n1", None)];
+        collector_with("nvme0n1", PASSED).fill_verdicts(&mut devs);
+        assert_eq!(devs[0].smart_ok, Some(true));
+
+        let mut devs = vec![device("sda", None)];
+        collector_with("sda", FAILING).fill_verdicts(&mut devs);
+        assert_eq!(devs[0].smart_ok, Some(false));
+    }
+
+    #[test]
+    fn failing_wins_and_passing_only_fills_a_gap() {
+        let mut devs = vec![device("sda", Some(true))];
+        collector_with("sda", FAILING).fill_verdicts(&mut devs);
+        assert_eq!(devs[0].smart_ok, Some(false));
+
+        let mut devs = vec![device("sda", Some(false))];
+        collector_with("sda", PASSED).fill_verdicts(&mut devs);
+        assert_eq!(devs[0].smart_ok, Some(false));
+
+        // No verdict leaves whatever the platform said.
+        let mut devs = vec![device("sda", None), device("sdb", Some(true))];
+        collector_with("sda", REFUSED).fill_verdicts(&mut devs);
+        assert_eq!(devs[0].smart_ok, None);
+        assert_eq!(devs[1].smart_ok, Some(true));
+    }
+
+    #[test]
+    fn a_sleeping_disk_keeps_its_last_verdict() {
+        let mut c = collector_with("sda", PASSED);
+        c.apply("sda", classify("sda", Some(STANDBY_EXIT), b""));
+        let mut devs = vec![device("sda", None)];
+        c.fill_verdicts(&mut devs);
+        assert_eq!(devs[0].smart_ok, Some(true));
     }
 }
