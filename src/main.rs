@@ -12,6 +12,7 @@ mod app;
 mod collect;
 mod config;
 mod insights;
+mod model;
 mod sanitize;
 mod tabs;
 mod term;
@@ -42,7 +43,7 @@ const VERSION: &str = match option_env!("DISKWATCH_BUILD_VERSION") {
                   Precedence: CLI flag > environment variable > config file > default."
 )]
 struct Cli {
-    /// Start on a specific tab (overview, devices, volumes, fs, io, smart, hot, insights).
+    /// Start on a specific tab (overview, drives, volumes, io, files, insights).
     #[arg(long, value_parser = config::validate_tab)]
     tab: Option<String>,
 
@@ -76,15 +77,14 @@ struct Cli {
     #[arg(long, conflicts_with = "graph_fade")]
     no_graph_fade: bool,
 
-    /// Start in Lite: one 80×24 screen, six keys — read and write
-    /// throughput, capacity with a time-to-full projection, and the
-    /// busiest files. Toggle either way at runtime with `L`.
+    /// Start in Lite: one calm screen with read and write traffic, how full
+    /// each volume is, each drive's health, and the programs that are
+    /// writing. Toggle either way at runtime with `L`.
     #[arg(long)]
     lite: bool,
 
-    /// Start in the dense view: six btop-style boxes tiling the screen with
-    /// zero chrome rows — a mirrored read/write graph, per-device table,
-    /// latency histogram, capacity, SMART and hot files, all at once.
+    /// Start in the dense view: six numbered boxes on one screen with
+    /// traffic, drives, waits, volumes, health and files.
     /// Cycle views at runtime with `V`.
     ///
     /// `--v2` and `--btop` are kept as hidden aliases: they are what this
@@ -99,7 +99,7 @@ struct Cli {
     #[arg(long, value_parser = config::validate_view)]
     view: Option<String>,
 
-    /// Watch this path in the Hot Files tab *instead of* the defaults
+    /// Watch this path in the Files tab *instead of* the defaults
     /// ($HOME plus the OS log and tmp directories). Repeatable. A leading
     /// `~` expands to $HOME, for the case where your shell didn't.
     ///
@@ -156,6 +156,7 @@ struct Resolved {
     /// Roots replacing the defaults, or `None` to keep them.
     watch_replace: Option<Vec<PathBuf>>,
     watch_extra: Vec<PathBuf>,
+    history: bool,
 }
 
 /// Fold the three sources into one set of settings.
@@ -233,6 +234,7 @@ fn resolve(cli: &Cli, cfg: &Config, env_watch: Option<Vec<PathBuf>>) -> Resolved
         visible_columns: cfg.columns.unwrap_or(VisibleColumns(VisibleColumns::ALL)),
         watch_replace,
         watch_extra,
+        history: cfg.history.unwrap_or(true),
     }
 }
 
@@ -328,6 +330,10 @@ fn main() -> Result<()> {
         config_source: cfg.source.clone(),
         config_warnings: cfg.warnings.clone(),
         no_config: cli.no_config,
+        // --no-config leaves nothing behind.
+        history_path: (r.history && !cli.no_config)
+            .then(collect::history::default_path)
+            .flatten(),
     })
 }
 
@@ -625,7 +631,7 @@ mod cli_tests {
         );
         assert_eq!(r.theme, "dark");
         assert_eq!(r.view, ViewMode::Dense);
-        assert_eq!(r.tab, TabId::Smart);
+        assert_eq!(r.tab, TabId::Drives);
     }
 
     /// ...and with no flag, the file is what's left standing.
@@ -636,7 +642,7 @@ mod cli_tests {
             graph: Some("dots".into()),
             graph_fade: Some(true),
             view: Some(ViewMode::Dense),
-            tab: Some(TabId::Hot),
+            tab: Some(TabId::Files),
             smart_interval_secs: Some(30),
             refresh_interval_ms: Some(2000),
             temp_unit: Some(TempUnit::Fahrenheit),
@@ -648,7 +654,7 @@ mod cli_tests {
         assert_eq!(r.graph, "dots");
         assert!(r.graph_fade);
         assert_eq!(r.view, ViewMode::Dense);
-        assert_eq!(r.tab, TabId::Hot);
+        assert_eq!(r.tab, TabId::Files);
         assert_eq!(r.smart_interval_secs, 30);
         assert_eq!(r.refresh_interval_ms, 2000);
         assert_eq!(r.temp_unit, TempUnit::Fahrenheit);
@@ -713,7 +719,7 @@ mod cli_tests {
     #[test]
     fn an_unknown_tab_is_rejected_rather_than_silently_ignored() {
         assert!(Cli::try_parse_from(["diskwatch", "--tab", "hto"]).is_err());
-        assert_eq!(defaults(&["--tab", "hot"]).tab, TabId::Hot);
+        assert_eq!(defaults(&["--tab", "hot"]).tab, TabId::Files);
     }
 
     /// The generated file has to survive a round trip through the parser

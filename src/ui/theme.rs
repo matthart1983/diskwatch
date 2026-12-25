@@ -29,6 +29,7 @@ pub struct Theme {
     pub green: Color,
     pub yellow: Color,
     pub cyan: Color,
+    pub blue: Color,
     pub magenta: Color,
     pub white: Color,
 
@@ -70,6 +71,7 @@ pub const fn dark() -> Theme {
         green: Color::Rgb(0x5c, 0xd9, 0x89),
         yellow: Color::Rgb(0xf0, 0xc0, 0x60),
         cyan: Color::Rgb(0x5f, 0xdc, 0xff),
+        blue: Color::Rgb(0x79, 0xb8, 0xff),
         magenta: Color::Rgb(0xd9, 0x7a, 0xff),
         white: Color::Rgb(0xe6, 0xf0, 0xf2),
         br_green: Color::Rgb(0x9a, 0xe6, 0xb4),
@@ -103,6 +105,7 @@ pub const fn light() -> Theme {
         green: Color::Rgb(0, 120, 50),
         yellow: Color::Rgb(170, 110, 0),
         cyan: Color::Rgb(0, 100, 160),
+        blue: Color::Rgb(40, 70, 200),
         magenta: Color::Rgb(120, 60, 160),
         // Emphasis on a light bg is darker, not lighter.
         white: Color::Rgb(0, 0, 0),
@@ -132,6 +135,7 @@ pub const fn ocean() -> Theme {
         green: Color::Rgb(0x31, 0xE7, 0x22),
         yellow: Color::Rgb(0xEA, 0xEC, 0x23),
         cyan: Color::Rgb(0x14, 0xF0, 0xF0),
+        blue: Color::Rgb(0xA8, 0xD4, 0xFF),
         magenta: Color::Rgb(0xFF, 0x40, 0xFF),
         white: Color::Rgb(0xCB, 0xCC, 0xCD),
         br_green: Color::Rgb(0x31, 0xE7, 0x22),
@@ -160,6 +164,7 @@ pub const fn solarized() -> Theme {
         green: Color::Rgb(133, 153, 0),
         yellow: Color::Rgb(181, 137, 0),
         cyan: Color::Rgb(42, 161, 152),
+        blue: Color::Rgb(38, 139, 210),
         magenta: Color::Rgb(211, 54, 130),
         white: Color::Rgb(147, 161, 161), // base1
         br_green: Color::Rgb(152, 175, 0),
@@ -184,6 +189,7 @@ pub const fn dracula() -> Theme {
         green: Color::Rgb(80, 250, 123),
         yellow: Color::Rgb(241, 250, 140),
         cyan: Color::Rgb(139, 233, 253),
+        blue: Color::Rgb(130, 170, 255),
         magenta: Color::Rgb(189, 147, 249), // purple
         white: Color::Rgb(248, 248, 242),
         br_green: Color::Rgb(120, 255, 150),
@@ -212,6 +218,7 @@ pub const fn nord() -> Theme {
         green: Color::Rgb(163, 190, 140),
         yellow: Color::Rgb(235, 203, 139),
         cyan: Color::Rgb(136, 192, 208), // frost 1
+        blue: Color::Rgb(120, 170, 235),
         magenta: Color::Rgb(180, 142, 173),
         white: Color::Rgb(229, 233, 240),
         br_green: Color::Rgb(180, 205, 160),
@@ -255,6 +262,8 @@ pub const fn terminal() -> Theme {
         green: Color::Green,
         yellow: Color::Yellow,
         cyan: Color::Cyan,
+        // The plain blue is close to unreadable on black in many palettes.
+        blue: Color::LightBlue,
         magenta: Color::Magenta,
         white: Color::White,
         br_green: Color::LightGreen,
@@ -320,8 +329,8 @@ pub fn cycle() -> &'static str {
 /// that needs RGB to measure has to pin `dark` explicitly rather than
 /// inherit it.
 ///
-/// Crate-visible because the theme is crate-wide: `ui::braille`'s ramp tests
-/// set it too, and a second module racing this one would reintroduce exactly
+/// Crate-visible because the theme is crate-wide: the settings tests set
+/// it too, and a second module racing this one would reintroduce exactly
 /// the flake this exists to prevent.
 ///
 /// Tests that only read (`by_name`, `dark()`, `terminal()`) touch no global
@@ -449,6 +458,20 @@ mod tests {
                 ratio >= 3.0,
                 "{n}: dim text contrast {ratio:.1}:1 below 3:1"
             );
+        }
+    }
+
+    #[test]
+    fn every_theme_tells_reads_from_writes_and_both_from_its_background() {
+        for n in THEME_NAMES {
+            let t = by_name(n);
+            assert_ne!(t.blue, t.magenta, "{n}");
+            assert_ne!(t.blue, t.cyan, "{n}: cyan is for keys");
+            for c in [t.blue, t.magenta] {
+                if let Some(ratio) = contrast(c, t.bg) {
+                    assert!(ratio >= 2.5, "{n}: {c:?} is {ratio:.1}:1");
+                }
+            }
         }
     }
 

@@ -1,11 +1,7 @@
 //! Per-mount capacity growth trend and time-to-full projection.
 //!
-//! The Lite view's capacity line is built on the premise that "11 days
-//! left" is more actionable than "94% full" — which means the trend is
-//! the load-bearing part, not the gauge. Nothing else in diskwatch
-//! computed it: `collect::filesystems` documented growth as something
-//! "the App computes from a snapshot ring", and the FS tab renders a
-//! placeholder. This is that ring.
+//! "Full in about 9h" is more use than "94% full", so the trend matters as
+//! much as the gauge. Every view reads it from here.
 //!
 //! ## How the trend is measured
 //! One `used_bytes` sample per mount per second, kept for
@@ -102,6 +98,22 @@ impl GrowthTracker {
             .retain(|mount, _| live.contains(mount.as_str()));
     }
 
+    /// Every sample still in the window, oldest first: seconds ago, and
+    /// bytes used.
+    pub fn samples(&self, mount: &str) -> Vec<(f64, u64)> {
+        let Some(series) = self.by_mount.get(mount) else {
+            return Vec::new();
+        };
+        let Some((newest, _)) = series.samples.last() else {
+            return Vec::new();
+        };
+        series
+            .samples
+            .iter()
+            .map(|(t, used)| (newest.duration_since(*t).as_secs_f64(), *used))
+            .collect()
+    }
+
     /// Trend for one mount, or `None` while the window is still too
     /// short to say anything honest.
     pub fn growth(&self, mount: &str, used_bytes: u64, size_bytes: u64) -> Option<Growth> {
@@ -145,10 +157,7 @@ mod tests {
             size_bytes: size,
             used_bytes: used,
             avail_bytes: size - used,
-            inode_pct: None,
-            is_removable: false,
             is_system: false,
-            ro_image: false,
             ignored: false,
         }
     }

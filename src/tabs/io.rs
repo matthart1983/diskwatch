@@ -1,313 +1,295 @@
-//! IO tab — port of `dwRenderIo`.
-//!
-//! 4-up grid of per-device panels. Each shows read/write rates,
-//! sparkline history, and inline summary stats. Latency / queue depth
-//! are deferred; the panel shows "—" for those slots.
+//! IO: one band per working drive, its traffic beside how long it made
+//! requests wait. The bands share a scale, so they compare by eye.
 
-use ratatui::layout::{Constraint, Direction, Layout, Rect};
-use ratatui::style::{Modifier, Style};
-use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph};
-use ratatui::Frame;
+use ratatui::buffer::Buffer;
+use ratatui::layout::Rect;
 
 use crate::app::App;
-use crate::collect::{DeviceHistory, IoTick};
-use crate::ui::format::fmt_rate;
-use crate::ui::graph;
-use crate::ui::palette as p;
+use crate::collect::io::WAIT_BANDS;
+use crate::model::Drive;
+use crate::tabs::overview::{busy_color, wait_color};
+use crate::ui::kit::{self, bold, m, seg, t, w, Seg};
+use crate::ui::{palette as p, words};
 
-pub fn draw(f: &mut Frame, area: Rect, app: &App) {
-    if app.io.latest.is_empty() {
-        draw_empty(f, area);
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum IoSort {
+    #[default]
+    Busiest,
+    Name,
+}
+
+impl IoSort {
+    pub fn next(self) -> Self {
+        match self {
+            IoSort::Busiest => IoSort::Name,
+            IoSort::Name => IoSort::Busiest,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            IoSort::Busiest => "sort: busiest",
+            IoSort::Name => "sort: name",
+        }
+    }
+}
+
+/// The drives with a band: those doing something, or all of them when none
+/// is.
+pub fn order(app: &App) -> Vec<&Drive> {
+    let working: Vec<&Drive> = app.model.drives.iter().filter(|d| !d.idle).collect();
+    let mut v = if working.is_empty() {
+        app.model.drives.iter().collect()
+    } else {
+        working
+    };
+    if app.io_sort == IoSort::Name {
+        v.sort_by(|a, b| a.name.cmp(&b.name));
+    }
+    v
+}
+
+/// The least a band can be drawn in: a line each for reads and writes, two
+/// rows of graph either side of the middle, and the border.
+const MIN_BAND: u16 = 8;
+
+pub fn draw(buf: &mut Buffer, area: Rect, app: &App) {
+    let order = order(app);
+    let Some(d) = app.selected_drive(&order) else {
+        let r = kit::panel(buf, area, &[w("io")], &[]);
+        kit::line(buf, r, 0, &[m("No drives found.")], &[]);
+        return;
+    };
+    let sel = order.iter().position(|x| x.name == d.name).unwrap_or(0);
+    let (bands, below) = kit::top(area, area.height.saturating_sub(1));
+    let fit = (bands.height / MIN_BAND).clamp(1, order.len() as u16);
+    let first = (sel + 1).saturating_sub(fit as usize);
+    let shown = &order[first..first + fit as usize];
+
+    let left_w = if area.width >= 96 {
+        area.width - 46
+    } else {
+        area.width
+    };
+    let cells = left_w.saturating_sub(4);
+    let series: Vec<(Vec<f64>, Vec<f64>)> = shown
+        .iter()
+        .map(|d| match app.io.history.get(&d.name) {
+            Some(h) => (
+                kit::points(&h.read_bps, h.pushed, kit::WINDOW, cells),
+                kit::points(&h.write_bps, h.pushed, kit::WINDOW, cells),
+            ),
+            None => Default::default(),
+        })
+        .collect();
+    let (mut hi_r, mut hi_w) = (0.0_f64, 0.0_f64);
+    for (up, down) in &series {
+        hi_r = hi_r.max(kit::ceiling(up, 1e5));
+        hi_w = hi_w.max(kit::ceiling(down, 1e5));
+    }
+
+    let mut y = bands.y;
+    for (i, d) in shown.iter().enumerate() {
+        let left = shown.len() as u16 - i as u16;
+        let band = Rect {
+            y,
+            height: (bands.bottom() - y) / left,
+            ..bands
+        };
+        y += band.height;
+        let (graph, side) = kit::split(band, left_w);
+        let on = order.len() > 1 && first + i == sel;
+        traffic(buf, graph, app, d, &series[i], (hi_r, hi_w), on);
+        if side.width > 0 {
+            waiting(buf, side, app, d);
+        }
+    }
+    kit::line(
+        buf,
+        crate::ui::chrome::row(below, 0),
+        0,
+        &rest(app, &order, first, fit, below.width),
+        &[],
+    );
+}
+
+fn traffic(
+    buf: &mut Buffer,
+    area: Rect,
+    app: &App,
+    d: &Drive,
+    (up, down): &(Vec<f64>, Vec<f64>),
+    (hi_r, hi_w): (f64, f64),
+    selected: bool,
+) {
+    let holds = if d.mounts.is_empty() {
+        d.what.clone()
+    } else {
+        format!("{}   {}", d.what, d.holds_long)
+    };
+    let mark = if selected { "\u{25b8} " } else { "" };
+    let r = kit::panel(
+        buf,
+        area,
+        &[bold(mark, p::cyan()), w(d.name.clone())],
+        &[m(holds)],
+    );
+    let mut read = vec![m("read "), bold(words::rate(d.read), p::read())];
+    if area.width < 96 {
+        // No room for the panel beside it, so its headline goes here.
+        if let Some(x) = d.wait {
+            read.push(m("   usual wait "));
+            read.push(seg(words::ms(x.usual_ms), wait_color(app, d)));
+        }
+        if let Some(b) = d.busy {
+            read.push(m("   busy "));
+            read.push(seg(words::pct(b), busy_color(b)));
+        }
+    }
+    kit::line(buf, r, 0, &read, &[m(words::axis(hi_r))]);
+    let graph = kit::rows(r, 1, r.height.saturating_sub(2));
+    kit::mirror(buf, graph, graph.height * 2 / 5, (up, hi_r), (down, hi_w));
+    let write = [m("write "), bold(words::rate(d.write), p::write())];
+    kit::line(
+        buf,
+        r,
+        r.height.saturating_sub(1),
+        &write,
+        &[m(words::axis(hi_w))],
+    );
+}
+
+fn waiting(buf: &mut Buffer, area: Rect, app: &App, d: &Drive) {
+    let r = kit::panel(
+        buf,
+        area,
+        &[w(format!("wait on {}", d.name))],
+        &[m("how long requests took")],
+    );
+    let c = wait_color(app, d);
+    let strong = |s: String| if c == p::fg() { w(s) } else { bold(s, c) };
+    match d.busy {
+        Some(b) => {
+            let pct = [bold(format!("{:>5}", words::pct(b)), busy_color(b))];
+            kit::line(buf, r, 0, &[m("busy")], &pct);
+            let bar = Rect {
+                x: r.x + 7,
+                width: r.width.saturating_sub(14),
+                ..kit::rows(r, 0, 1)
+            };
+            kit::bar(buf, bar, b, busy_color(b));
+        }
+        None => kit::line(buf, r, 0, &[m("busy: not measured on this system")], &[]),
+    }
+    let Some(x) = d.wait else {
+        kit::line(buf, r, 1, &[m("no requests in two minutes")], &[]);
+        return;
+    };
+    kit::line(
+        buf,
+        r,
+        1,
+        &[
+            m("usual "),
+            strong(words::ms(x.usual_ms)),
+            m("      slowest 1% "),
+            strong(words::ms(x.worst_ms)),
+        ],
+        &[],
+    );
+    if r.height < 7 {
+        // Name the band most requests were in.
+        let top = (0..5).max_by(|a, b| x.shares[*a].total_cmp(&x.shares[*b]));
+        let top = top.unwrap_or(0);
+        let text = if x.shares[top] > 0.995 {
+            format!("all {}", WAIT_BANDS[top])
+        } else {
+            format!("{} {}", words::pct(x.shares[top]), WAIT_BANDS[top])
+        };
+        kit::line(buf, r, 3, &[m(text)], &[]);
         return;
     }
-
-    let rows = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Length(2), Constraint::Min(8)])
-        .split(area);
-
-    draw_summary_line(f, rows[0], app);
-    draw_panel_grid(f, rows[1], app);
-}
-
-fn draw_empty(f: &mut Frame, area: Rect) {
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(p::faint()).bg(p::bg()))
-        .title(Span::styled(
-            " IO ",
-            Style::default().fg(p::cyan()).add_modifier(Modifier::BOLD),
-        ))
-        .style(Style::default().bg(p::bg()));
-    let inner = block.inner(area);
-    f.render_widget(block, area);
-    f.render_widget(
-        Paragraph::new(vec![
-            Line::from(""),
-            Line::from(Span::styled(
-                "  No IO data yet — sampling begins on the first tick.",
-                Style::default().fg(p::dim()),
-            )),
-        ])
-        .style(Style::default().bg(p::bg())),
-        inner,
-    );
-}
-
-fn draw_summary_line(f: &mut Frame, area: Rect, app: &App) {
-    let (agg, write) = crate::collect::io::aggregate(&app.io.latest);
-    let any_split = app.io.latest.iter().any(|t| t.split.is_some());
-    let read = agg - write;
-    let mut spans = vec![
-        Span::raw(" "),
-        Span::styled("aggregate", Style::default().fg(p::dim())),
-        Span::raw("  "),
-        Span::styled(
-            fmt_rate(agg),
-            Style::default().fg(p::cyan()).add_modifier(Modifier::BOLD),
-        ),
-    ];
-    if any_split {
-        spans.push(Span::raw("   "));
-        spans.push(Span::styled("read ", Style::default().fg(p::dim())));
-        spans.push(Span::styled(
-            fmt_rate(read),
-            Style::default().fg(p::green()).add_modifier(Modifier::BOLD),
-        ));
-        spans.push(Span::raw("   "));
-        spans.push(Span::styled("write ", Style::default().fg(p::dim())));
-        spans.push(Span::styled(
-            fmt_rate(write),
-            Style::default().fg(p::cyan()).add_modifier(Modifier::BOLD),
-        ));
-    } else {
-        spans.push(Span::raw("   "));
-        spans.push(Span::styled(
-            "(read+write combined; split pending IOKit Statistics)",
-            Style::default().fg(p::dim()),
-        ));
-    }
-    spans.push(Span::raw("   "));
-    spans.push(Span::styled(
-        format!(
-            "{} device{}",
-            app.io.latest.len(),
-            if app.io.latest.len() == 1 { "" } else { "s" }
-        ),
-        Style::default().fg(p::dim()),
-    ));
-    f.render_widget(
-        Paragraph::new(Line::from(spans)).style(Style::default().bg(p::bg())),
-        Rect {
-            x: area.x,
-            y: area.y,
-            width: area.width,
-            height: 1,
-        },
-    );
-}
-
-fn draw_panel_grid(f: &mut Frame, area: Rect, app: &App) {
-    let panels = panel_areas(area, app.io.latest.len());
-    for (panel_area, tick) in panels.into_iter().zip(app.io.latest.iter()) {
-        let history = app.io.history.get(&tick.device);
-        draw_panel(f, panel_area, tick, history);
-    }
-}
-
-fn panel_areas(area: Rect, n: usize) -> Vec<Rect> {
-    // Up to a 2x2 grid; for >4 devices, render the first 4 (rare on
-    // workstations).
-    let n = n.min(4);
-    if n == 0 {
-        return Vec::new();
-    }
-    let cols = if n == 1 { 1 } else { 2 };
-    let rows = n.div_ceil(cols);
-
-    let row_constraints: Vec<Constraint> = (0..rows)
-        .map(|_| Constraint::Ratio(1, rows as u32))
-        .collect();
-    let row_areas = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints(row_constraints)
-        .split(area);
-
-    let mut out = Vec::with_capacity(n);
-    for (r, row_area) in row_areas.iter().enumerate() {
-        let in_row = if r == rows - 1 && !n.is_multiple_of(cols) {
-            n % cols
+    let from = if r.height >= 8 { 3 } else { 2 };
+    for (i, (label, share)) in WAIT_BANDS.iter().zip(x.shares).enumerate() {
+        let row = kit::rows(r, from + i as u16, 1);
+        let pct = if share > 0.0 {
+            words::pct(share)
         } else {
-            cols
+            String::new()
         };
-        let col_constraints: Vec<Constraint> = (0..in_row)
-            .map(|_| Constraint::Ratio(1, in_row as u32))
-            .collect();
-        let col_areas = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints(col_constraints)
-            .split(*row_area);
-        for c in col_areas.iter() {
-            out.push(*c);
-            if out.len() == n {
-                return out;
+        kit::line(buf, row, 0, &[m(*label)], &[t(pct)]);
+        let bar = Rect {
+            x: row.x + 14,
+            width: row.width.saturating_sub(21),
+            ..row
+        };
+        // Amber from the band the drive is being called slow for.
+        let slow = c != p::fg() && i >= 2;
+        kit::bar(buf, bar, share, if slow { p::yellow() } else { p::fg() });
+    }
+    // A single tall band has room to show when it was slow, as well as
+    // how much.
+    let used = from + 6;
+    if r.height >= used + 5 {
+        let Some(h) = app.io.history.get(&d.name) else {
+            return;
+        };
+        let ms = h.wait.iter().map(|s| s.mean_ms().unwrap_or(0.0)).collect();
+        let pts = kit::points(&ms, h.pushed, kit::WINDOW, r.width);
+        let hi = crate::ui::graph::nice_ceil(pts.iter().copied().fold(0.1, f64::max));
+        let span = kit::last(h.wait.len(), r.width);
+        kit::line(buf, r, used, &[m(span)], &[m(words::ms(hi))]);
+        kit::area(buf, kit::rows(r, used + 1, r.height), &pts, hi, c);
+    }
+}
+
+/// What has no band, and why.
+fn rest(app: &App, order: &[&Drive], first: usize, fit: u16, cells: u16) -> Vec<Seg> {
+    let mut out: Vec<Seg> = Vec::new();
+    let hidden = order.len() - fit as usize;
+    if hidden > 0 {
+        let of = format!(
+            "{} to {} of {}.   ",
+            first + 1,
+            first + fit as usize,
+            order.len()
+        );
+        out.push(m(of));
+    }
+    let idle: Vec<&str> = app
+        .model
+        .drives
+        .iter()
+        .filter(|d| !order.iter().any(|o| o.name == d.name))
+        .map(|d| d.name.as_str())
+        .collect();
+    if !idle.is_empty() {
+        out.push(t(words::list(&idle)));
+        out.push(m(" idle.   "));
+    }
+    let mut stacked: Vec<&str> = Vec::new();
+    for v in &app.model.volumes {
+        let Some(stack) = &v.stack else { continue };
+        for (_, _, n) in stack.flat() {
+            let measured = app.io.history.contains_key(&n.name);
+            if measured && !n.under.is_empty() && !stacked.contains(&n.name.as_str()) {
+                stacked.push(&n.name);
             }
         }
     }
+    if !stacked.is_empty() {
+        stacked.sort();
+        let (verb, are) = if stacked.len() == 1 {
+            ("sits", "it is")
+        } else {
+            ("sit", "they are")
+        };
+        out.push(t(words::list(&stacked)));
+        out.push(m(if cells >= 120 {
+            format!(" {verb} on these drives, so {are} listed in Volumes and not counted twice.")
+        } else {
+            format!(" {verb} on these: see Volumes.")
+        }));
+    }
     out
-}
-
-fn latency_line(tick: &IoTick) -> Line<'static> {
-    let Some(pct) = tick.latency_pct else {
-        return Line::from(Span::styled(
-            "lat   no samples yet",
-            Style::default().fg(p::dim()),
-        ));
-    };
-    let color = |us: f64| {
-        if us >= 10_000.0 {
-            p::red()
-        } else if us >= 2_000.0 {
-            p::yellow()
-        } else if us > 0.0 {
-            p::fg()
-        } else {
-            p::dim()
-        }
-    };
-    let lbl = |us: f64| {
-        if us <= 0.0 {
-            "—".to_string()
-        } else if us >= 1_000.0 {
-            format!("{:.1}ms", us / 1_000.0)
-        } else {
-            format!("{:.0}µs", us)
-        }
-    };
-    Line::from(vec![
-        Span::styled("lat ", Style::default().fg(p::dim())),
-        Span::styled("r ", Style::default().fg(p::dim())),
-        Span::styled("p50 ", Style::default().fg(p::dim())),
-        Span::styled(lbl(pct.p50_r), Style::default().fg(color(pct.p50_r))),
-        Span::raw(" "),
-        Span::styled("p99 ", Style::default().fg(p::dim())),
-        Span::styled(
-            lbl(pct.p99_r),
-            Style::default()
-                .fg(color(pct.p99_r))
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::raw("   "),
-        Span::styled("w ", Style::default().fg(p::dim())),
-        Span::styled("p50 ", Style::default().fg(p::dim())),
-        Span::styled(lbl(pct.p50_w), Style::default().fg(color(pct.p50_w))),
-        Span::raw(" "),
-        Span::styled("p99 ", Style::default().fg(p::dim())),
-        Span::styled(
-            lbl(pct.p99_w),
-            Style::default()
-                .fg(color(pct.p99_w))
-                .add_modifier(Modifier::BOLD),
-        ),
-    ])
-}
-
-fn draw_panel(f: &mut Frame, area: Rect, tick: &IoTick, history: Option<&DeviceHistory>) {
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(p::faint()).bg(p::bg()))
-        .title(Span::styled(
-            format!(" {} ", tick.device),
-            Style::default().fg(p::cyan()).add_modifier(Modifier::BOLD),
-        ))
-        .style(Style::default().bg(p::bg()));
-    let inner = block.inner(area);
-    f.render_widget(block, area);
-
-    if inner.height < 5 || inner.width < 20 {
-        return;
-    }
-
-    // Top line: per-direction rates.
-    let mut rate_spans: Vec<Span> = Vec::new();
-    if let Some((r, w)) = tick.split {
-        rate_spans.push(Span::styled("read ", Style::default().fg(p::dim())));
-        rate_spans.push(Span::styled(
-            fmt_rate(r),
-            Style::default().fg(p::green()).add_modifier(Modifier::BOLD),
-        ));
-        rate_spans.push(Span::raw("   "));
-        rate_spans.push(Span::styled("write ", Style::default().fg(p::dim())));
-        rate_spans.push(Span::styled(
-            fmt_rate(w),
-            Style::default().fg(p::cyan()).add_modifier(Modifier::BOLD),
-        ));
-    } else {
-        rate_spans.push(Span::styled("rate ", Style::default().fg(p::dim())));
-        rate_spans.push(Span::styled(
-            fmt_rate(tick.bps),
-            Style::default().fg(p::cyan()).add_modifier(Modifier::BOLD),
-        ));
-    }
-    let summary = Line::from(rate_spans);
-    f.render_widget(
-        Paragraph::new(summary).style(Style::default().bg(p::bg())),
-        Rect {
-            x: inner.x + 1,
-            y: inner.y,
-            width: inner.width.saturating_sub(2),
-            height: 1,
-        },
-    );
-
-    // Second line: latency percentiles.
-    let lat_line = latency_line(tick);
-    f.render_widget(
-        Paragraph::new(lat_line).style(Style::default().bg(p::bg())),
-        Rect {
-            x: inner.x + 1,
-            y: inner.y + 1,
-            width: inner.width.saturating_sub(2),
-            height: 1,
-        },
-    );
-
-    // Single chart of combined throughput. Routed through the graph
-    // module so it follows the app-wide bars/dots setting; baseline-aware
-    // so the panel is visually filled from the first sample.
-    if let Some(h) = history {
-        let panel_inner_h = inner.height.saturating_sub(3);
-        let data: Vec<f64> = h.combined.iter().copied().collect();
-        graph::render(
-            f.buffer_mut(),
-            Rect {
-                x: inner.x + 1,
-                y: inner.y + 2,
-                width: inner.width.saturating_sub(2),
-                height: panel_inner_h,
-            },
-            &data,
-            p::cyan(),
-            graph::opts(),
-        );
-    }
-
-    // Footer note explains the percentile semantics so the user knows
-    // what they're looking at.
-    if inner.height >= 6 {
-        let lat = Line::from(vec![Span::styled(
-            "  p50/p99 of per-tick averages — micro-spikes invisible without eBPF/IOReport",
-            Style::default().fg(p::dim()),
-        )]);
-        f.render_widget(
-            Paragraph::new(lat).style(Style::default().bg(p::bg())),
-            Rect {
-                x: inner.x + 1,
-                y: inner.y + inner.height - 1,
-                width: inner.width.saturating_sub(2),
-                height: 1,
-            },
-        );
-    }
 }

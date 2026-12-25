@@ -33,7 +33,6 @@ pub struct Mount {
     pub fs_type: String,
     pub total: u64,
     pub available: u64,
-    pub removable: bool,
     pub read_only: bool,
 }
 
@@ -141,6 +140,43 @@ pub fn not_responding() -> Vec<PathBuf> {
     }
 }
 
+/// Every mount point, and whether it is held in memory (tmpfs, ramfs).
+/// [`in_memory`] needs the others too: a disk can be mounted under /tmp.
+pub fn memory_map() -> Vec<(PathBuf, bool)> {
+    #[cfg(target_os = "linux")]
+    {
+        let table = std::fs::read_to_string("/proc/mounts").unwrap_or_default();
+        parse_memory_map(&table)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Vec::new()
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_memory_map(table: &str) -> Vec<(PathBuf, bool)> {
+    table
+        .lines()
+        .filter_map(|l| {
+            let mut f = l.split_whitespace().skip(1);
+            let point = f.next()?.replace("\\040", " ");
+            let kind = f.next()?;
+            Some((PathBuf::from(point), matches!(kind, "tmpfs" | "ramfs")))
+        })
+        .collect()
+}
+
+/// Whether a file at `path` is in memory: writing to it never reaches a
+/// drive. Decided by the deepest mount above it, and by the later entry
+/// where one covers another.
+pub fn in_memory(map: &[(PathBuf, bool)], path: &std::path::Path) -> bool {
+    let above = map.iter().filter(|(point, _)| path.starts_with(point));
+    above
+        .max_by_key(|(point, _)| point.components().count())
+        .is_some_and(|(_, memory)| *memory)
+}
+
 /// Every mounted filesystem with a size, as sysinfo would list it, minus any
 /// that didn't answer.
 #[cfg(target_os = "linux")]
@@ -153,7 +189,6 @@ pub fn list() -> Vec<Mount> {
         }
     }
     let answers = ask_all(&points, statvfs, BUDGET, shared());
-    let removable = removable_devices();
 
     let mut out = Vec::new();
     let mut not_responding: Vec<PathBuf> = Vec::new();
@@ -169,7 +204,6 @@ pub fn list() -> Vec<Mount> {
             Some(None) => {}
             Some(Some(space)) if space.total == 0 => {}
             Some(Some(space)) => out.push(Mount {
-                removable: removable.iter().any(|r| r.as_os_str() == e.device.as_str()),
                 device: e.device,
                 mount_point: e.mount_point,
                 fs_type: e.fs_type,
@@ -194,7 +228,6 @@ pub fn list() -> Vec<Mount> {
             fs_type: d.file_system().to_string_lossy().into_owned(),
             total: d.total_space(),
             available: d.available_space(),
-            removable: d.is_removable(),
             read_only: d.is_read_only(),
         })
         .collect()
@@ -253,23 +286,6 @@ fn parse_mounts(content: &str) -> Vec<Entry> {
                 fs_type: fs_type.to_string(),
             })
         })
-        .collect()
-}
-
-/// Devices with a `usb-` name under /dev/disk/by-id, which is how sysinfo
-/// decides a disk is removable.
-#[cfg(target_os = "linux")]
-fn removable_devices() -> Vec<PathBuf> {
-    let Ok(dir) = std::fs::read_dir("/dev/disk/by-id/") else {
-        return Vec::new();
-    };
-    dir.flatten()
-        .filter(|e| {
-            e.file_name()
-                .to_str()
-                .is_some_and(|n| n.starts_with("usb-"))
-        })
-        .filter_map(|e| e.path().canonicalize().ok())
         .collect()
 }
 
@@ -419,5 +435,17 @@ systemd-1 /mnt/auto autofs rw 0 0
     fn statvfs_reads_the_root_filesystem() {
         let root = statvfs(Path::new("/")).expect("statvfs /");
         assert!(root.total > 0 && root.available <= root.total, "{root:?}");
+    }
+
+    #[test]
+    fn the_deepest_mount_decides_what_is_in_memory() {
+        let map = parse_memory_map(
+            "/dev/sda1 / ext4 rw 0 0\ntmpfs /tmp tmpfs rw 0 0\n/dev/sdb1 /tmp/disk ext4 rw 0 0\n",
+        );
+        let at = |p: &str| in_memory(&map, std::path::Path::new(p));
+        assert!(at("/tmp/x.log"));
+        assert!(!at("/tmp/disk/x.log"));
+        assert!(!at("/tmpfile"), "a whole path component, not a prefix");
+        assert!(!at("/home/x"));
     }
 }

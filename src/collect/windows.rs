@@ -19,12 +19,10 @@ pub struct WindowsDevice {
     pub name: String,
     pub kind: DeviceKind,
     pub model: String,
-    pub bus: String,
     pub firmware: Option<String>,
     pub serial: Option<String>,
     pub size_bytes: u64,
     pub used_bytes: u64,
-    pub removable: bool,
     pub smart_ok: Option<bool>,
 }
 
@@ -71,12 +69,10 @@ pub fn collect() -> Vec<WindowsDevice> {
             name,
             kind,
             model,
-            bus: String::new(),
             firmware: None,
             serial: None,
             size_bytes: total,
             used_bytes: used,
-            removable,
             smart_ok: None,
         });
     }

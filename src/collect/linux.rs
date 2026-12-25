@@ -26,7 +26,6 @@ pub struct LinuxDevice {
     pub firmware: Option<String>,
     pub serial: Option<String>,
     pub size_bytes: u64,
-    pub removable: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -105,7 +104,7 @@ fn parse_block(base: &Path, name: &str) -> LinuxDevice {
 
     let kind = if name.starts_with("nvme") {
         LinuxKind::Nvme
-    } else if removable {
+    } else if removable || on_usb(base) {
         LinuxKind::UsbMassStorage
     } else if rotational {
         LinuxKind::Hdd
@@ -122,8 +121,16 @@ fn parse_block(base: &Path, name: &str) -> LinuxDevice {
         firmware,
         serial,
         size_bytes: size_sectors.saturating_mul(SECTOR_BYTES),
-        removable,
     }
+}
+
+/// Many USB SSDs and docks say they aren't removable. Their place in the
+/// device tree still goes through a USB controller.
+fn on_usb(base: &Path) -> bool {
+    fs::canonicalize(base).is_ok_and(|p| {
+        p.components()
+            .any(|c| c.as_os_str().to_string_lossy().starts_with("usb"))
+    })
 }
 
 fn read_trim(path: &Path) -> Option<String> {

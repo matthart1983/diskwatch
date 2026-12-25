@@ -1,9 +1,10 @@
-pub mod braille;
 pub mod chrome;
 pub mod dense;
 pub mod format;
 pub mod graph;
+pub mod kit;
 pub mod lite;
 pub mod palette;
 pub mod term_palette;
 pub mod theme;
+pub mod words;

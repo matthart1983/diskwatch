@@ -7,185 +7,181 @@
 //! - **Linux**: `/proc/diskstats` columns 5/9 (sectors) and 6/10
 //!   (milliseconds spent on IO).
 //!
-//! Each sample at 5Hz computes the avg per-op service time (Total Time
-//! Δ / Operations Δ) for the interval. We retain the last
-//! `WINDOW_SAMPLES` of those observations per device and surface
-//! `p50 / p99 / p999` against that rolling window.
+//! Each sample at 5Hz computes the average time a request took (total time
+//! Δ / operations Δ) per direction. [`Wait`] turns two minutes of those into
+//! the usual wait, the slowest 1% and how requests spread over the bands.
+//! Every view reads that one definition.
 //!
-//! **Honest scope:** these are *percentiles of per-tick averages*, not
-//! of individual operations. They catch sustained slow stretches; they
-//! cannot see a single 50ms outlier hiding inside an otherwise-fast
-//! 200ms-sample window. Real per-op p99 needs eBPF biolatency (Linux)
-//! or IOReport subscription (macOS), both deferred.
+//! **Honest scope:** a request counts at the mean of its 200 ms sample, so
+//! a sustained slow stretch shows and a single 50 ms outlier among fast
+//! requests doesn't. Real per-request times need eBPF biolatency (Linux) or
+//! an IOReport subscription (macOS), both deferred.
 
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
-/// Milliseconds between `sample()` calls actually doing work — 5Hz, matching
-/// the technical doc's per-device IO loop. Anything drawing a raw per-device
-/// ring computes its window from this rather than assuming a rate.
+/// How often the kernel's counters are read.
 pub const SAMPLE_MS: usize = 200;
-
-/// Minimum interval between `sample()` calls actually doing work.
 const SAMPLE_INTERVAL: Duration = Duration::from_millis(SAMPLE_MS as u64);
 
-/// Milliseconds per entry in the graph ring — one entry per character column.
-///
-/// The decimation happens HERE, on the way in, not in the renderer. A graph
-/// that averages pairs of samples at draw time re-pairs them every time a new
-/// sample arrives, because the window it reads slides by one: every column's
-/// value changes on every tick and the whole graph shimmers instead of
-/// scrolling. One ring entry per column means a new sample shifts the graph by
-/// exactly one column and leaves the rest untouched.
-pub const GRAPH_SAMPLE_MS: usize = HISTORY_MS;
-/// The cadence every live history on the dense screen advances at, and the
-/// window every one of them covers.
-///
-/// They used to disagree: a 400ms graph beside a 5Hz device sparkline beside a
-/// 1Hz file sparkline, spanning 48s, 48s, 60s and five minutes respectively.
-/// Four windows and three animation rates on one screen means nothing on it
-/// can be read against anything else.
-pub const HISTORY_MS: usize = 500;
-pub const HISTORY_SECS: usize = 60;
+/// Samples kept per series: twice the two minutes every graph covers, so a
+/// graph that rounds its samples per column up still has data on the left.
+pub const RING_LEN: usize = 1200;
 
-/// 5Hz samples folded into each graph entry.
-const GRAPH_DECIMATE: u32 = (GRAPH_SAMPLE_MS / 200) as u32;
+/// Samples behind "now" figures, two seconds of them. One 200 ms sample
+/// jumps about too much to read.
+const NOW_SAMPLES: usize = 10;
 
-/// Graph-ring length, in columns. Covers a 1200-column terminal, and at 400ms
-/// per column it holds eight minutes.
-const GRAPH_RING_LEN: usize = 1200;
+/// Samples behind the usual and slowest waits: the two minutes the graphs
+/// cover.
+const WAIT_SAMPLES: usize = 600;
 
-/// Sparkline ring length — 240 samples at 5Hz = 48s of throughput.
-/// Large enough that on a 130-wide terminal the visible window already
-/// has real samples once the ring is warm.
-pub const RING_LEN: usize = 240;
-
-/// Host-wide 1 Hz ring length, in seconds of history.
-///
-/// The Lite view draws one sample per chart column and its charts are
-/// as wide as the terminal, so this has to cover the widest sensible
-/// terminal rather than Lite's 78-column reference grid. Lite takes the
-/// rightmost `content_w` samples and left-pads if the ring is still
-/// warming.
-pub const AGG_RING_SECS: usize = 300;
-
-/// Latency observation window — 300 samples at 5Hz = 60s of percentile
-/// history per device per direction.
-const LATENCY_WINDOW: usize = 300;
-
-/// Upper edges of the latency histogram, in milliseconds. Seven buckets:
-/// `<0.1 · 0.1-0.5 · 0.5-1 · 1-5 · 5-10 · 10-50 · >50`.
-///
-/// The design's latency box exists to show the TAIL, so the long buckets are
-/// kept even when they hold single-digit counts.
-pub const LAT_EDGES_MS: [f64; 6] = [0.1, 0.5, 1.0, 5.0, 10.0, 50.0];
-pub const LAT_BUCKETS: usize = LAT_EDGES_MS.len() + 1;
-/// Index of the first bucket in the ">10ms" tail. Derived, not typed, so the
-/// tail and the histogram's own colouring can't disagree about where it starts.
-pub const LAT_TAIL_FROM: usize = 4 + 1;
-
-/// Which bucket a service time falls in.
-pub fn lat_bucket(ms: f64) -> usize {
-    LAT_EDGES_MS
-        .iter()
-        .position(|&e| ms < e)
-        .unwrap_or(LAT_BUCKETS - 1)
-}
+/// Upper edges, in ms, of all but the last [`WAIT_BANDS`] band.
+pub const WAIT_EDGES_MS: [f64; 4] = [1.0, 10.0, 50.0, 100.0];
+pub const WAIT_BANDS: [&str; 5] = [
+    "under 1 ms",
+    "1 to 10 ms",
+    "10 to 50 ms",
+    "50 to 100 ms",
+    "over 100 ms",
+];
 
 #[derive(Debug, Default, Clone)]
 pub struct IoTick {
     pub device: String,
-    /// Combined read + write bytes/sec.
-    pub bps: f64,
     /// Per-direction byte rates.
     pub split: Option<(f64, f64)>,
-    /// Per-direction operations/sec (read, write).
-    ///
-    /// Measured per direction rather than derived from a share of the total:
-    /// a fixed split reads plausibly while a box is calm and then reports a
-    /// read-heavy workload through a write storm.
-    pub iops: Option<(f64, f64)>,
-    /// Fraction of the interval the device had IO in flight, 0..1.
-    ///
-    /// `None` where the platform doesn't expose it. Linux has `io_ticks`
-    /// (`/proc/diskstats` field 13), which is exactly this. macOS's
-    /// `IOBlockStorageDriver` exposes summed *service* time, which on a
-    /// deep-queue NVMe routinely exceeds wall-clock and would read as a
-    /// permanent 100% — so macOS reports nothing rather than something
-    /// confident and wrong, and the UI renders `--`.
-    pub util: Option<f64>,
-    /// Requests in flight at sample time. Linux only (field 12).
-    pub inflight: Option<u32>,
-    /// Ops per latency bucket over the last [`LATENCY_WINDOW`] samples.
-    ///
-    /// **Honest scope**, same caveat as `latency_pct`: each sample contributes
-    /// its whole op count to the bucket containing that sample's *mean*
-    /// service time. It is a histogram of per-tick means weighted by ops, not
-    /// of individual operations — it will show a sustained slow stretch, and
-    /// will smear a single 50ms outlier into whatever its 200ms tick averaged.
-    /// Real per-op buckets need eBPF `biolatency`; see the module docs.
-    pub lat_hist: [u64; LAT_BUCKETS],
-    /// Avg per-op service time for the most recent interval, in µs,
-    /// (read, write). `None` when no ops happened. Kept for callers
-    /// that want the most-recent observation rather than the windowed
-    /// percentile (e.g. drill-in views).
-    #[allow(dead_code)]
-    pub latency_avg: Option<(f64, f64)>,
-    /// Percentiles of avg-per-op samples over the last `LATENCY_WINDOW`
-    /// observations. See module docs for what this measures.
-    pub latency_pct: Option<LatencyPct>,
 }
 
+/// What one sample says about waiting, per direction: the mean time a
+/// request took in ms, and how many there were.
 #[derive(Debug, Default, Clone, Copy)]
-pub struct LatencyPct {
-    pub p50_r: f64,
-    pub p99_r: f64,
-    /// p99.9 — surfaces with a 300-sample window what p99 can't catch
-    /// with only 100. Not yet displayed; reserved for a drill-in view.
-    #[allow(dead_code)]
-    pub p999_r: f64,
-    pub p50_w: f64,
-    pub p99_w: f64,
-    #[allow(dead_code)]
-    pub p999_w: f64,
+pub struct WaitSample {
+    pub read: Option<(f64, f64)>,
+    pub write: Option<(f64, f64)>,
+}
+
+impl WaitSample {
+    /// Mean over both directions, in ms.
+    pub fn mean_ms(&self) -> Option<f64> {
+        let parts = [self.read, self.write];
+        let ops: f64 = parts.iter().flatten().map(|(_, n)| n).sum();
+        let ms: f64 = parts.iter().flatten().map(|(ms, n)| ms * n).sum();
+        (ops > 0.0).then_some(ms / ops)
+    }
+}
+
+/// How long requests have taken over the last two minutes. The kernel gives
+/// a total time per sample, not one per request, so a request counts at its
+/// sample's mean: a long slow stretch shows, one slow request among many
+/// quick ones doesn't.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Wait {
+    /// Half of all requests took no longer than this.
+    pub usual_ms: f64,
+    /// The slowest 1% took longer than this.
+    pub worst_ms: f64,
+    /// Share of requests in each of [`WAIT_BANDS`], adding up to 1.
+    pub shares: [f64; 5],
+}
+
+fn wait_of(mut samples: Vec<(f64, f64)>) -> Option<Wait> {
+    samples.retain(|(ms, ops)| *ops > 0.0 && ms.is_finite());
+    let total: f64 = samples.iter().map(|(_, n)| n).sum();
+    if total <= 0.0 {
+        return None;
+    }
+    samples.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let at = |q: f64| {
+        let mut seen = 0.0;
+        for (ms, n) in &samples {
+            seen += n;
+            if seen >= q * total {
+                return *ms;
+            }
+        }
+        samples[samples.len() - 1].0
+    };
+    let mut shares = [0.0; 5];
+    for (ms, n) in &samples {
+        let band = WAIT_EDGES_MS.iter().position(|e| ms < e).unwrap_or(4);
+        shares[band] += n / total;
+    }
+    Some(Wait {
+        usual_ms: at(0.50),
+        worst_ms: at(0.99),
+        shares,
+    })
 }
 
 #[derive(Debug, Default, Clone)]
 pub struct DeviceHistory {
-    pub combined: VecDeque<f64>,
-    /// Per-tick avg read latency in µs.
-    pub read_us: VecDeque<f64>,
-    /// Per-tick avg write latency in µs.
-    pub write_us: VecDeque<f64>,
-    /// Per-direction byte rates, one entry per 5Hz sample. The 2.0 view draws
-    /// a mirrored read/write graph per device, which the combined ring can't
-    /// feed.
     pub read_bps: VecDeque<f64>,
     pub write_bps: VecDeque<f64>,
-    /// Ops per latency bucket, one entry per sample. Summed over the window to
-    /// produce [`IoTick::lat_hist`]; kept per-sample so the window slides
-    /// instead of accumulating since boot.
-    pub lat_hist: VecDeque<[u64; LAT_BUCKETS]>,
-    /// Samples ever pushed, including those that have aged out.
-    ///
-    /// A sparkline squeezes a long ring into a dozen columns, and grouping
-    /// those samples by their position in the ring re-groups them every time
-    /// one ages out — every column changes and the sparkline shimmers rather
-    /// than scrolls. Grouping by ABSOLUTE index instead keeps a group's
-    /// membership fixed for its whole life. See `dense::condense`.
+    /// Fraction of each sample the device had IO in flight, 0..1. Empty
+    /// where the platform doesn't expose it. Linux has `io_ticks`
+    /// (`/proc/diskstats` field 13), which is exactly this. macOS's
+    /// `IOBlockStorageDriver` exposes summed *service* time, which on a
+    /// deep-queue NVMe routinely exceeds wall-clock and would read as a
+    /// permanent 100%, so macOS reports nothing.
+    pub util: VecDeque<f64>,
+    /// One entry per sample, empty ones included, so it lines up with the
+    /// byte rates.
+    pub wait: VecDeque<WaitSample>,
+    /// Samples ever pushed, including those that have aged out. A graph
+    /// groups samples into columns by this count rather than by position in
+    /// the ring, or every column would change each time one ages out.
     pub pushed: u64,
 }
 
+/// Mean of the newest `n` entries.
+fn newest_mean(q: &VecDeque<f64>, n: usize) -> f64 {
+    let n = n.min(q.len());
+    q.iter().rev().take(n).sum::<f64>() / n.max(1) as f64
+}
+
 impl DeviceHistory {
-    /// Ops per bucket across the whole retained window.
-    pub fn hist_sum(&self) -> [u64; LAT_BUCKETS] {
-        let mut out = [0u64; LAT_BUCKETS];
-        for s in &self.lat_hist {
-            for (o, v) in out.iter_mut().zip(s.iter()) {
-                *o = o.saturating_add(*v);
-            }
-        }
-        out
+    /// Read and write bytes a second, now.
+    pub fn now(&self) -> (f64, f64) {
+        (
+            newest_mean(&self.read_bps, NOW_SAMPLES),
+            newest_mean(&self.write_bps, NOW_SAMPLES),
+        )
+    }
+
+    /// Busy fraction now, where the platform measures it.
+    pub fn busy(&self) -> Option<f64> {
+        (!self.util.is_empty()).then(|| newest_mean(&self.util, NOW_SAMPLES))
+    }
+
+    /// (mean busy fraction, mean bytes/sec) over the last two minutes: how
+    /// busy the device has been, for ranking one against another. Averaged
+    /// so the order doesn't change with every 200 ms sample.
+    pub fn load(&self) -> (f64, f64) {
+        let mean = |q: &VecDeque<f64>| newest_mean(q, WAIT_SAMPLES);
+        (
+            mean(&self.util),
+            mean(&self.read_bps) + mean(&self.write_bps),
+        )
+    }
+
+    /// Bytes read and written over the last two minutes.
+    pub fn recent_bytes(&self) -> f64 {
+        let sum = |q: &VecDeque<f64>| q.iter().rev().take(WAIT_SAMPLES).sum::<f64>();
+        (sum(&self.read_bps) + sum(&self.write_bps)) * SAMPLE_MS as f64 / 1000.0
+    }
+
+    /// Waits for reads and writes together.
+    pub fn wait(&self) -> Option<Wait> {
+        let recent = self.wait.iter().rev().take(WAIT_SAMPLES);
+        wait_of(recent.flat_map(|s| [s.read, s.write]).flatten().collect())
+    }
+
+    /// Waits for writes alone, the fair comparison between the two halves
+    /// of a mirror: they get the same writes but not the same reads.
+    pub fn write_wait(&self) -> Option<Wait> {
+        let recent = self.wait.iter().rev().take(WAIT_SAMPLES);
+        wait_of(recent.filter_map(|s| s.write).collect())
     }
 }
 
@@ -198,81 +194,17 @@ struct DeviceTotals {
     total_time_read_ns: u64,
     total_time_write_ns: u64,
     /// Cumulative time the device had IO in flight. `None` where the platform
-    /// doesn't measure it — see [`IoTick::util`].
+    /// doesn't measure it, see [`IoTick::util`].
     busy_ns: Option<u64>,
-    /// Instantaneous queue depth, not cumulative.
-    inflight: Option<u32>,
-}
-
-/// Host-wide read/write byte rates at 1 Hz, summed across devices.
-///
-/// The per-device `history` rings are 5 Hz and per-device; the Lite
-/// view wants one aggregate sample per chart column per second. Rather
-/// than resample per frame, we accumulate the 5 Hz samples and emit
-/// their mean once a second — the mean, not the last value, because a
-/// second of throughput is the average over that second and taking the
-/// final 200ms slice would show phantom idle gaps between bursts.
-#[derive(Debug, Default)]
-pub struct AggHistory {
-    pub read_bps: VecDeque<f64>,
-    pub write_bps: VecDeque<f64>,
-    /// The same totals at one entry per graph column — see [`GRAPH_SAMPLE_MS`].
-    ///
-    /// Separate from the 1Hz rings above, which are Lite's: its charts want one
-    /// sample per second per column, and the dense view's mirror wants a column
-    /// it can scroll by exactly one on each new reading.
-    pub read_bps_graph: VecDeque<f64>,
-    pub write_bps_graph: VecDeque<f64>,
-    /// Accumulator for the graph entry currently being filled.
-    g_read: f64,
-    g_write: f64,
-    g_n: u32,
-    /// Accumulator for the second currently in progress.
-    acc_read: f64,
-    acc_write: f64,
-    acc_n: u32,
-    last_emit: Option<Instant>,
-}
-
-impl AggHistory {
-    fn accumulate(&mut self, read_bps: f64, write_bps: f64, now: Instant) {
-        // One graph column per GRAPH_DECIMATE samples, emitted whole.
-        self.g_read += read_bps;
-        self.g_write += write_bps;
-        self.g_n += 1;
-        if self.g_n >= GRAPH_DECIMATE {
-            let n = self.g_n as f64;
-            push_ring(&mut self.read_bps_graph, self.g_read / n, GRAPH_RING_LEN);
-            push_ring(&mut self.write_bps_graph, self.g_write / n, GRAPH_RING_LEN);
-            self.g_read = 0.0;
-            self.g_write = 0.0;
-            self.g_n = 0;
-        }
-
-        self.acc_read += read_bps;
-        self.acc_write += write_bps;
-        self.acc_n += 1;
-
-        let last = *self.last_emit.get_or_insert(now);
-        if now.duration_since(last) < Duration::from_secs(1) {
-            return;
-        }
-        let n = self.acc_n.max(1) as f64;
-        push_ring(&mut self.read_bps, self.acc_read / n, AGG_RING_SECS);
-        push_ring(&mut self.write_bps, self.acc_write / n, AGG_RING_SECS);
-        self.acc_read = 0.0;
-        self.acc_write = 0.0;
-        self.acc_n = 0;
-        self.last_emit = Some(now);
-    }
 }
 
 pub struct IoCollector {
     last_sample: Instant,
     prev_totals: HashMap<String, DeviceTotals>,
     pub history: HashMap<String, DeviceHistory>,
-    /// Host-wide 1 Hz rings. See [`AggHistory`].
-    pub agg: AggHistory,
+    /// The physical disks added up, sample by sample. Only the byte rates
+    /// are filled in.
+    pub agg: DeviceHistory,
     pub latest: Vec<IoTick>,
     #[cfg(target_os = "windows")]
     cached_drives: Vec<WindowsDrive>,
@@ -287,7 +219,7 @@ impl IoCollector {
             last_sample: Instant::now() - SAMPLE_INTERVAL,
             prev_totals: HashMap::new(),
             history: HashMap::new(),
-            agg: AggHistory::default(),
+            agg: DeviceHistory::default(),
             latest: Vec::new(),
             #[cfg(target_os = "windows")]
             cached_drives: enumerate_windows_drives(),
@@ -296,7 +228,6 @@ impl IoCollector {
         }
     }
 
-    /// Current host-wide (read, write) byte rates, summed across devices.
     /// Host-wide read/write rates, over the physical devices only.
     ///
     /// A LUKS volume on an NVMe reports its traffic as `dm-0` AND as
@@ -335,14 +266,7 @@ impl IoCollector {
             let Some(prev) = self.prev_totals.get(device).copied() else {
                 new_latest.push(IoTick {
                     device: device.clone(),
-                    bps: 0.0,
                     split: Some((0.0, 0.0)),
-                    iops: Some((0.0, 0.0)),
-                    util: None,
-                    inflight: t.inflight,
-                    lat_hist: [0; LAT_BUCKETS],
-                    latency_avg: None,
-                    latency_pct: None,
                 });
                 continue;
             };
@@ -358,22 +282,12 @@ impl IoCollector {
 
             let read_bps = read_bytes_delta / elapsed;
             let write_bps = write_bytes_delta / elapsed;
-            let bps = read_bps + write_bps;
 
-            let (latency_avg, sample_r_us, sample_w_us) = if read_ops_delta + write_ops_delta == 0 {
-                (None, None, None)
-            } else {
-                let r_us = if read_ops_delta > 0 {
-                    Some((read_time_delta as f64 / read_ops_delta as f64) / 1_000.0)
-                } else {
-                    None
-                };
-                let w_us = if write_ops_delta > 0 {
-                    Some((write_time_delta as f64 / write_ops_delta as f64) / 1_000.0)
-                } else {
-                    None
-                };
-                (Some((r_us.unwrap_or(0.0), w_us.unwrap_or(0.0))), r_us, w_us)
+            let mean =
+                |ns: u64, ops: u64| (ops > 0).then_some((ns as f64 / ops as f64 / 1e6, ops as f64));
+            let wait = WaitSample {
+                read: mean(read_time_delta, read_ops_delta),
+                write: mean(write_time_delta, write_ops_delta),
             };
 
             // Busy fraction. `busy_ns` is time-with-IO-in-flight, so it is
@@ -387,79 +301,39 @@ impl IoCollector {
                 _ => None,
             };
 
-            // Attribute this tick's ops to the bucket its mean service time
-            // lands in, per direction. See `IoTick::lat_hist` for what this
-            // does and does not measure.
-            let mut hist = [0u64; LAT_BUCKETS];
-            if let Some(us) = sample_r_us {
-                hist[lat_bucket(us / 1_000.0)] += read_ops_delta;
-            }
-            if let Some(us) = sample_w_us {
-                hist[lat_bucket(us / 1_000.0)] += write_ops_delta;
-            }
-
             let h = self.history.entry(device.clone()).or_default();
-            push_ring(&mut h.combined, bps, RING_LEN);
             h.pushed += 1;
             push_ring(&mut h.read_bps, read_bps, RING_LEN);
             push_ring(&mut h.write_bps, write_bps, RING_LEN);
-            if let Some(v) = sample_r_us {
-                push_ring(&mut h.read_us, v, LATENCY_WINDOW);
+            if let Some(u) = util {
+                push_ring(&mut h.util, u, RING_LEN);
             }
-            if let Some(v) = sample_w_us {
-                push_ring(&mut h.write_us, v, LATENCY_WINDOW);
+            if h.wait.len() == RING_LEN {
+                h.wait.pop_front();
             }
-            while h.lat_hist.len() >= LATENCY_WINDOW {
-                h.lat_hist.pop_front();
-            }
-            h.lat_hist.push_back(hist);
-            let lat_hist = h.hist_sum();
-
-            // Recompute percentiles from the windows. Sorts a copy each
-            // time — cheap at this scale (≤300 samples).
-            let latency_pct = if !h.read_us.is_empty() || !h.write_us.is_empty() {
-                let (p50_r, p99_r, p999_r) = percentiles(&h.read_us);
-                let (p50_w, p99_w, p999_w) = percentiles(&h.write_us);
-                Some(LatencyPct {
-                    p50_r,
-                    p99_r,
-                    p999_r,
-                    p50_w,
-                    p99_w,
-                    p999_w,
-                })
-            } else {
-                None
-            };
+            h.wait.push_back(wait);
 
             new_latest.push(IoTick {
                 device: device.clone(),
-                bps,
                 split: Some((read_bps, write_bps)),
-                iops: Some((
-                    read_ops_delta as f64 / elapsed,
-                    write_ops_delta as f64 / elapsed,
-                )),
-                util,
-                inflight: t.inflight,
-                lat_hist,
-                latency_avg,
-                latency_pct,
             });
         }
         new_latest.sort_by(|a, b| a.device.cmp(&b.device));
 
-        // Host-wide rings, summed over this tick's devices. Done here
-        // rather than from `latest` on demand so a paused UI doesn't
-        // leave a hole in the series it later scrolls through.
-        let (agg_r, agg_w) = new_latest
-            .iter()
-            .filter_map(|t| t.split)
-            .fold((0.0, 0.0), |(r, w), (dr, dw)| (r + dr, w + dw));
-        self.agg.accumulate(agg_r, agg_w, now);
-
-        self.latest = new_latest;
+        self.publish(new_latest);
         self.prev_totals = totals;
+    }
+
+    /// Make `ticks` the latest reading and add it to the host-wide rings.
+    fn publish(&mut self, ticks: Vec<IoTick>) {
+        self.latest = ticks;
+        // Host-wide rings, over the same devices as every other total.
+        // Done here rather than from `latest` on demand so a paused UI
+        // doesn't leave a hole in the series it later scrolls through.
+        let (agg_r, agg_w) = self.totals_bps();
+        self.agg.pushed += 1;
+        push_ring(&mut self.agg.read_bps, agg_r, RING_LEN);
+        push_ring(&mut self.agg.write_bps, agg_w, RING_LEN);
     }
 
     fn read_totals(&mut self) -> HashMap<String, DeviceTotals> {
@@ -534,7 +408,6 @@ fn totals_windows(drives: &[WindowsDrive]) -> HashMap<String, DeviceTotals> {
                 // Windows does not expose a cumulative busy-time counter the
                 // way Linux's io_ticks does, so utilisation stays `--`.
                 busy_ns: None,
-                inflight: Some(perf.queue_depth),
             },
         );
     }
@@ -790,7 +663,6 @@ fn totals_macos() -> HashMap<String, DeviceTotals> {
                     // IOBlockStorageDriver counts service time, not
                     // time-with-IO-in-flight. See `IoTick::util`.
                     busy_ns: None,
-                    inflight: None,
                 },
             )
         })
@@ -845,12 +717,9 @@ fn parse_diskstats(text: &str) -> HashMap<String, DeviceTotals> {
         let Ok(ms_writing) = fields[10].parse::<u64>() else {
             continue;
         };
-        // Fields 12 and 13: requests in flight, and milliseconds spent doing
-        // IO — the latter is time-with-at-least-one-request-queued, which is
-        // exactly `%util`. Both are optional: they arrived in 2.6.25, and a
-        // short line means an older kernel rather than a parse failure, so
-        // they degrade to None and the UI renders `--`.
-        let inflight = fields.get(11).and_then(|f| f.parse::<u32>().ok());
+        // Field 13: milliseconds spent with at least one request queued,
+        // which is exactly `%util`. It arrived in 2.6.25; a short line means
+        // an older kernel rather than a parse failure, so it's None there.
         let busy_ns = fields
             .get(12)
             .and_then(|f| f.parse::<u64>().ok())
@@ -865,7 +734,6 @@ fn parse_diskstats(text: &str) -> HashMap<String, DeviceTotals> {
                 total_time_read_ns: ms_reading.saturating_mul(MS_TO_NS),
                 total_time_write_ns: ms_writing.saturating_mul(MS_TO_NS),
                 busy_ns,
-                inflight,
             },
         );
     }
@@ -917,44 +785,6 @@ fn push_ring(q: &mut VecDeque<f64>, v: f64, cap: usize) {
     q.push_back(v);
 }
 
-/// Returns (p50, p99, p999) of the values in `samples`. Empty input
-/// yields zeros so the caller can use them in arithmetic without
-/// branching.
-fn percentiles(samples: &VecDeque<f64>) -> (f64, f64, f64) {
-    if samples.is_empty() {
-        return (0.0, 0.0, 0.0);
-    }
-    let mut v: Vec<f64> = samples.iter().copied().collect();
-    v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let pct = |p: f64| {
-        let idx = ((p / 100.0) * (v.len() - 1) as f64).round() as usize;
-        v[idx.min(v.len() - 1)]
-    };
-    (pct(50.0), pct(99.0), pct(99.9))
-}
-
-/// Sums device rates for the Overview "AGG IO" panel.
-pub fn aggregate(latest: &[IoTick]) -> (f64, f64) {
-    // Physical devices only — see `totals_bps` for why.
-    let phys = || latest.iter().filter(|t| is_summed(&t.device));
-    let combined: f64 = phys().map(|t| t.bps).sum();
-    let write: f64 = phys().filter_map(|t| t.split.map(|(_, w)| w)).sum();
-    (combined, write)
-}
-
-/// Worst p99 across all devices. Reads the max of read-p99 and
-/// write-p99 per device, then takes the max across devices.
-pub fn worst_p99_us(latest: &[IoTick]) -> Option<f64> {
-    let mut worst: Option<f64> = None;
-    for t in latest {
-        if let Some(pct) = t.latency_pct {
-            let candidate = pct.p99_r.max(pct.p99_w);
-            worst = Some(worst.map_or(candidate, |w| w.max(candidate)));
-        }
-    }
-    worst
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -986,37 +816,49 @@ mod tests {
         assert!(!is_partition_name("dm-12"));
     }
 
-    #[test]
-    fn percentiles_basic() {
-        let v: VecDeque<f64> = (1..=100).map(|x| x as f64).collect();
-        let (p50, p99, p999) = percentiles(&v);
-        // Nearest-rank with (N-1) indexing: idx = round(p * 99 / 100).
-        // p50 → idx 50 → v[50] = 51.
-        // p99 → idx 98 → v[98] = 99.
-        // p999 → idx 99 → v[99] = 100.
-        assert_eq!(p50, 51.0);
-        assert_eq!(p99, 99.0);
-        assert_eq!(p999, 100.0);
+    fn slow_then_fast(slow: f64, fast: f64) -> DeviceHistory {
+        let mut h = DeviceHistory::default();
+        for (ms, ops) in [(45.0, slow), (0.4, fast)] {
+            h.wait.push_back(WaitSample {
+                read: None,
+                write: Some((ms, ops)),
+            });
+        }
+        h
     }
 
     #[test]
-    fn percentiles_with_outlier() {
-        // 99 fast samples + 1 huge outlier. With only 100 samples, the
-        // outlier surfaces at p99.9 (round(0.999 * 99) = 99 → last
-        // value) but not at p99 (round(0.99 * 99) = 98 → second-last).
-        // This is the limitation the IO tab footer note is about.
-        let mut v: VecDeque<f64> = (0..99).map(|_| 100.0).collect();
-        v.push_back(50_000.0);
-        let (p50, p99, p999) = percentiles(&v);
-        assert_eq!(p50, 100.0);
-        assert_eq!(p99, 100.0);
-        assert_eq!(p999, 50_000.0);
+    fn waits_count_requests_not_samples() {
+        // One slow sample of 1 request and one fast one of 999: nearly
+        // every request was fast, and the slowest 1% was too.
+        let w = slow_then_fast(1.0, 999.0).wait().expect("requests");
+        assert_eq!((w.usual_ms, w.worst_ms), (0.4, 0.4));
+        let w = slow_then_fast(100.0, 900.0).wait().expect("requests");
+        assert_eq!((w.usual_ms, w.worst_ms), (0.4, 45.0));
+        assert!((w.shares[0] - 0.9).abs() < 1e-9, "{:?}", w.shares);
+        assert!((w.shares[2] - 0.1).abs() < 1e-9, "{:?}", w.shares);
     }
 
     #[test]
-    fn percentiles_empty() {
-        let v: VecDeque<f64> = VecDeque::new();
-        assert_eq!(percentiles(&v), (0.0, 0.0, 0.0));
+    fn no_requests_is_no_wait_rather_than_zero() {
+        assert_eq!(DeviceHistory::default().wait(), None);
+        let mut h = DeviceHistory::default();
+        h.wait.push_back(WaitSample::default());
+        assert_eq!(h.wait(), None);
+        assert_eq!(h.busy(), None, "never measured is not 0% busy");
+    }
+
+    #[test]
+    fn an_old_slow_stretch_ages_out() {
+        let mut h = slow_then_fast(100.0, 0.0);
+        for _ in 0..WAIT_SAMPLES {
+            h.wait.push_back(WaitSample {
+                read: Some((0.5, 10.0)),
+                write: None,
+            });
+        }
+        assert_eq!(h.wait().unwrap().worst_ms, 0.5);
+        assert_eq!(h.write_wait(), None);
     }
 }
 
@@ -1049,9 +891,7 @@ mod diskstats_tests {
         assert_eq!(d.ops_written, 2_274_743);
         assert_eq!(d.total_time_read_ns, 419_827 * 1_000_000);
         assert_eq!(d.total_time_write_ns, 1_936_114 * 1_000_000);
-        // Field 12 is in-flight, field 13 is io_ticks — the numbers that
-        // make utilisation and queue depth real on Linux.
-        assert_eq!(d.inflight, Some(0));
+        // Field 13 is io_ticks, the number that makes utilisation real.
         assert_eq!(d.busy_ns, Some(1_123_456 * 1_000_000));
     }
 
@@ -1072,7 +912,6 @@ mod diskstats_tests {
         let out = parse_diskstats(SHORT);
         let d = out.get("sda").expect("sda still parsed");
         assert_eq!(d.ops_read, 1_204_485);
-        assert_eq!(d.inflight, None, "renders as -- rather than 0");
         assert_eq!(d.busy_ns, None);
     }
 
@@ -1105,9 +944,7 @@ mod diskstats_tests {
         // machines that encrypt their disks.
         let tick = |name: &str, r: f64, w: f64| IoTick {
             device: name.to_string(),
-            bps: r + w,
             split: Some((r, w)),
-            ..Default::default()
         };
         let latest = vec![
             tick("nvme0n1", 100.0, 200.0),
@@ -1116,45 +953,34 @@ mod diskstats_tests {
             // Swap to zram is memory traffic, not disk IO.
             tick("zram0", 500.0, 900.0),
         ];
-        let (combined, write) = aggregate(&latest);
-        assert_eq!(combined, 300.0);
-        assert_eq!(write, 200.0);
+        let mut c = IoCollector::new();
+        c.publish(latest);
+        assert_eq!(c.totals_bps(), (100.0, 200.0));
         assert!(is_stacked_name("dm-0") && is_stacked_name("md0"));
         assert!(!is_stacked_name("nvme0n1") && !is_stacked_name("sda"));
     }
 
     #[test]
-    fn service_times_land_in_the_bucket_they_name() {
-        // The histogram's edges, walked from both sides.
-        assert_eq!(lat_bucket(0.0), 0);
-        assert_eq!(lat_bucket(0.099), 0);
-        assert_eq!(lat_bucket(0.1), 1);
-        assert_eq!(lat_bucket(0.5), 2);
-        assert_eq!(lat_bucket(1.0), 3);
-        assert_eq!(lat_bucket(4.99), 3);
-        assert_eq!(lat_bucket(5.0), 4);
-        assert_eq!(lat_bucket(10.0), LAT_TAIL_FROM);
-        assert_eq!(lat_bucket(49.9), LAT_TAIL_FROM);
-        assert_eq!(lat_bucket(50.0), LAT_BUCKETS - 1);
-        assert_eq!(lat_bucket(5_000.0), LAT_BUCKETS - 1);
-    }
-
-    #[test]
-    fn the_histogram_window_slides_instead_of_accumulating() {
-        // A histogram that only ever accumulates shows the machine's whole
-        // uptime, so a burst an hour ago never leaves the tail.
-        let mut h = DeviceHistory::default();
-        for i in 0..LATENCY_WINDOW + 50 {
-            let mut s = [0u64; LAT_BUCKETS];
-            s[if i < 50 { LAT_BUCKETS - 1 } else { 0 }] = 1;
-            while h.lat_hist.len() >= LATENCY_WINDOW {
-                h.lat_hist.pop_front();
-            }
-            h.lat_hist.push_back(s);
+    fn the_history_rings_count_the_same_devices_as_the_totals() {
+        // Every view draws and prints these rings. They used to add dm and
+        // md on top of the disks beneath: 10 MB/s to an encrypted disk was
+        // shown as 20.
+        let tick = |name: &str, r: f64, w: f64| IoTick {
+            device: name.to_string(),
+            split: Some((r, w)),
+        };
+        let mut c = IoCollector::new();
+        for _ in 0..6 {
+            let ticks = vec![
+                tick("dm-0", 1.0, 10.0),
+                tick("nvme0n1", 1.0, 10.0),
+                tick("zram0", 5.0, 5.0),
+            ];
+            c.publish(ticks);
         }
-        let sum = h.hist_sum();
-        assert_eq!(sum[LAT_BUCKETS - 1], 0, "the old burst never aged out");
-        assert_eq!(sum[0], LATENCY_WINDOW as u64);
+        assert_eq!(c.agg.now(), (1.0, 10.0));
+        assert_eq!(c.agg.pushed, 6);
+        assert_eq!(c.totals_bps(), (1.0, 10.0));
     }
 
     #[test]

@@ -4,7 +4,7 @@
 //! another user on the machine, and the SMART tab tells people to run
 //! diskwatch under sudo. ratatui doesn't protect against that: only
 //! `Buffer::set_stringn` filters control characters, `Span` rendering keeps
-//! them, and `braille::text` writes cells directly. The backend then emits
+//! them. The backend then emits
 //! every cell verbatim, so a file named `x\x1b]0;owned\x07` retitles the
 //! viewer's terminal, and the same route reaches screen clears, cursor moves
 //! and OSC 52 clipboard writes.
@@ -92,7 +92,6 @@ pub fn is_clean(buf: &Buffer) -> bool {
 mod tests {
     use super::*;
     use ratatui::layout::Rect;
-    use ratatui::style::Color;
     use ratatui::text::{Line, Span};
     use ratatui::widgets::{Paragraph, Widget};
 
@@ -157,7 +156,9 @@ mod tests {
     fn cleans_the_direct_cell_path() {
         let area = Rect::new(0, 0, 40, 1);
         let mut buf = Buffer::empty(area);
-        crate::ui::braille::text(&mut buf, 0, 0, HOSTILE, Color::White, false);
+        for (x, c) in HOSTILE.chars().take(buf.area.width as usize).enumerate() {
+            buf[(x as u16, 0)].set_char(c);
+        }
         assert!(!is_clean(&buf), "this path should need the scrub");
 
         scrub_buffer(&mut buf);

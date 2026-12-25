@@ -1,13 +1,12 @@
 //! Filesystem (mount) enumeration via `sysinfo::Disks`.
 //!
 //! One entry per mount point. sysinfo provides total / available bytes,
-//! file-system kind, mount path, device name. Inode usage and 7d growth
-//! aren't in sysinfo — inode % is `None` for now; growth is computed by
-//! the App from a snapshot ring.
+//! file-system kind, mount path, device name. Growth is
+//! `collect::growth`'s.
 
 use std::sync::OnceLock;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct FsTick {
     pub mount: String,
     pub device: String,
@@ -15,12 +14,7 @@ pub struct FsTick {
     pub size_bytes: u64,
     pub used_bytes: u64,
     pub avail_bytes: u64,
-    pub inode_pct: Option<u32>,
-    pub is_removable: bool,
     pub is_system: bool,
-    /// Read-only image mount (squashfs, loop, AppImage fuse, ...). Full by
-    /// construction, so it never raises a capacity alert.
-    pub ro_image: bool,
     /// Excluded from capacity alerts: a read-only image, or listed in the
     /// `ignore_fs_types` / `ignore_mounts` config keys.
     pub ignored: bool,
@@ -77,7 +71,6 @@ pub fn collect() -> Vec<FsTick> {
                     .is_some_and(|r| matches_rules(r, &mount, &fs_type));
             FsTick {
                 is_system: is_system_mount(&mount),
-                ro_image,
                 ignored,
                 mount,
                 device,
@@ -85,8 +78,6 @@ pub fn collect() -> Vec<FsTick> {
                 size_bytes: total,
                 used_bytes: used,
                 avail_bytes: avail,
-                inode_pct: None,
-                is_removable: d.removable,
             }
         })
         .collect();
