@@ -20,7 +20,7 @@ pub fn draw(buf: &mut Buffer, full: Rect, app: &App) {
         crate::app::LiveState::Live => vec![seg("\u{25cf}", p::green()), t(" live  ")],
         crate::app::LiveState::Paused => vec![bold("\u{25cf} paused  ", p::yellow())],
     };
-    let mut right = vec![m(format!("{}  ", app.host.hostname))];
+    let mut right = vec![m(format!("{}  ", chrome::host(app, full.width / 5)))];
     right.extend(live);
     right.push(w(jiff::ZonedDateTime::now()
         .strftime("%H:%M:%S")

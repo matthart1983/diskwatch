@@ -1466,7 +1466,26 @@ mod tests {
 
     #[test]
     fn the_trouble_is_on_every_screen() {
+        trouble_shows_everywhere(busy());
+    }
+
+    /// A Mac in CI had a name this long, and in Dense at 80 columns it left
+    /// no room to say what was wrong.
+    #[test]
+    fn a_long_host_name_does_not_push_the_trouble_off() {
         let mut app = busy();
+        app.host.hostname =
+            "rack22-bm204-0a1b2c3d-115a-4cad-8807-0a1b2c3d4e5f-0A1B2C3D4E5F.local".into();
+        trouble_shows_everywhere(app);
+        let mut app = busy();
+        app.host.hostname = "storage-1.a-long-domain.example.com".into();
+        app.view = ViewMode::Dense;
+        let out = text(&mut app, 80, 24);
+        let top = out.lines().next().unwrap();
+        assert!(top.contains("storage-1  "), "{top}");
+    }
+
+    fn trouble_shows_everywhere(mut app: App) {
         for (view, w, h) in [
             (ViewMode::Full, 150, 42),
             (ViewMode::Full, 80, 24),

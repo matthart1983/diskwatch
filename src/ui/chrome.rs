@@ -9,6 +9,7 @@ use ratatui::widgets::{Clear, Widget};
 
 use crate::app::{App, LiveState, ViewMode};
 use crate::tabs::{TabId, ALL_TABS};
+use crate::ui::format::cut_end;
 use crate::ui::kit::{self, bold, k, m, put, seg, t, w, Seg};
 use crate::ui::{palette as p, words};
 
@@ -20,6 +21,18 @@ pub fn row(full: Rect, dy: u16) -> Rect {
         width: r.width.saturating_sub(2),
         ..r
     }
+}
+
+/// The machine's name in at most `cells`: without its domain when that is
+/// what it takes, then cut. Some names run past 60 characters, and what is
+/// wrong matters more.
+pub fn host(app: &App, cells: u16) -> String {
+    let name = &app.host.hostname;
+    let cells = usize::from(cells);
+    if unicode_width::UnicodeWidthStr::width(name.as_str()) <= cells {
+        return name.clone();
+    }
+    cut_end(name.split('.').next().unwrap_or(name), cells)
 }
 
 fn live(app: &App) -> Vec<Seg> {
@@ -36,7 +49,10 @@ fn live(app: &App) -> Vec<Seg> {
 }
 
 pub fn header(buf: &mut Buffer, full: Rect, app: &App) {
-    let mut left = vec![w("diskwatch"), t(format!("  {}", app.host.hostname))];
+    let mut left = vec![
+        w("diskwatch"),
+        t(format!("  {}", host(app, full.width / 3))),
+    ];
     left.push(m(format!(
         "  {}",
         words::plural(app.model.drives.len(), "drive")

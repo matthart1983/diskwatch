@@ -807,6 +807,7 @@ pub(crate) mod tests {
     /// The staged NAS: /srv on a mirror of sda and sdb, / on an NVMe.
     pub(crate) fn nas() -> App {
         let mut app = App::new_for_test(TabId::Overview, ViewMode::Full);
+        app.host.hostname = "nas".into();
         app.hot_files.wait();
         app.hot_files.state.lock().unwrap().activity.clear();
         app.processes.programs.clear();
