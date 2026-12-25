@@ -67,7 +67,7 @@ impl WaitSample {
         let parts = [self.read, self.write];
         let ops: f64 = parts.iter().flatten().map(|(_, n)| n).sum();
         let ms: f64 = parts.iter().flatten().map(|(ms, n)| ms * n).sum();
-        (ops > 0.0).then(|| ms / ops)
+        (ops > 0.0).then_some(ms / ops)
     }
 }
 
@@ -284,7 +284,7 @@ impl IoCollector {
             let write_bps = write_bytes_delta / elapsed;
 
             let mean =
-                |ns: u64, ops: u64| (ops > 0).then(|| (ns as f64 / ops as f64 / 1e6, ops as f64));
+                |ns: u64, ops: u64| (ops > 0).then_some((ns as f64 / ops as f64 / 1e6, ops as f64));
             let wait = WaitSample {
                 read: mean(read_time_delta, read_ops_delta),
                 write: mean(write_time_delta, write_ops_delta),
