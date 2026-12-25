@@ -99,8 +99,11 @@ impl ActivityKind {
 #[derive(Debug, Clone)]
 pub struct FileActivity {
     pub path: PathBuf,
-    /// Events per second, exponentially smoothed.
+    /// Events per second, exponentially smoothed. A file changed `n` times
+    /// a second settles at `n`.
     pub events_per_sec: f64,
+    /// Events since the last `decay()`, not yet in `events_per_sec`.
+    pub pending: u32,
     pub total_events: u64,
     pub last_kind: ActivityKind,
     pub last_seen: Instant,
@@ -155,6 +158,7 @@ impl HotFileState {
             .or_insert_with(|| FileActivity {
                 path,
                 events_per_sec: 0.0,
+                pending: 0,
                 total_events: 0,
                 last_kind: kind,
                 last_seen: now,
@@ -163,10 +167,14 @@ impl HotFileState {
             });
         entry.total_events += 1;
         entry.last_kind = kind;
-        // Each event contributes +1 / interval to the smoothed rate; the
-        // App's tick will decay it back down. We pre-add 1.0 here so the
-        // event counts even if the next tick is a moment away.
-        entry.events_per_sec += 1.0;
+        // Counted here, folded into the rate by `decay()`. A path's first
+        // event goes straight in, at the weight that fold would give it, so
+        // a new file is listed without waiting for the next tick.
+        if entry.total_events == 1 {
+            entry.events_per_sec = 1.0 - EWMA_DECAY_PER_SEC;
+        } else {
+            entry.pending += 1;
+        }
         entry.last_seen = now;
     }
 }
@@ -371,30 +379,31 @@ impl HotFileWatcher {
         }
     }
 
-    /// Called from the App tick. Decays per-file rates back toward zero
-    /// based on elapsed time and prunes idle / overflowed entries.
+    /// Called from the App tick. Folds the events counted since the last
+    /// call into each file's rate, which decays toward zero without them,
+    /// and prunes idle / overflowed entries.
     pub fn decay(&self, elapsed: Duration) {
         let mut s = self.state.lock().unwrap();
         let now = Instant::now();
-        let factor = EWMA_DECAY_PER_SEC.powf(elapsed.as_secs_f64());
+        let secs = elapsed.as_secs_f64().max(0.001);
+        let factor = EWMA_DECAY_PER_SEC.powf(secs);
         s.activity.retain(|_, a| {
             if now.duration_since(a.last_seen) > PRUNE_IDLE {
                 return false;
             }
-            // Sample before decaying: `events_per_sec` currently holds
-            // the events this interval accumulated, which is the rate
-            // for the second just ended. Decaying first would record
-            // every sample already faded.
+            // The new rate counts for `1 - factor` and the old one for
+            // `factor`, so a steady rate settles at itself. Adding whole
+            // events instead made it settle at 1 / 0.13 = 7.7 times too high.
+            let measured = std::mem::take(&mut a.pending) as f64 / secs;
+            a.events_per_sec = a.events_per_sec * factor + measured * (1.0 - factor);
+            if a.events_per_sec < 0.001 {
+                a.events_per_sec = 0.0;
+            }
             if a.history.len() == HISTORY_LEN {
                 a.history.pop_front();
             }
             a.history.push_back(a.events_per_sec);
             a.pushed += 1;
-
-            a.events_per_sec *= factor;
-            if a.events_per_sec < 0.01 {
-                a.events_per_sec = 0.0;
-            }
             true
         });
         // Hard cap — if we somehow exceed it, drop the oldest entries.
@@ -438,18 +447,6 @@ impl HotFileWatcher {
         v.into_iter().cloned().collect()
     }
 
-    /// Hot-file activity per ZFS pool. `fs` is the current mount table.
-    pub fn pool_activity(&self, fs: &[crate::collect::FsTick]) -> HashMap<String, PoolHot> {
-        let s = self.state.lock().unwrap();
-        let active: Vec<(PathBuf, f64)> = s
-            .activity
-            .values()
-            .filter(|a| a.events_per_sec > 0.0)
-            .map(|a| (a.path.clone(), a.events_per_sec))
-            .collect();
-        attribute_to_pools(&active, fs, &s.watch_roots)
-    }
-
     /// Whether a background install is still running.
     pub fn installing(&self) -> bool {
         self.state.lock().unwrap().installing
@@ -458,13 +455,6 @@ impl HotFileWatcher {
     pub fn snapshot_meta(&self) -> (u64, Vec<PathBuf>, Option<String>) {
         let s = self.state.lock().unwrap();
         (s.total_events, s.watch_roots.clone(), s.error.clone())
-    }
-
-    /// Total tracked paths, regardless of how many a caller will actually
-    /// render — `top` truncates to a page size, and scrolling needs the
-    /// real count to clamp against.
-    pub fn active_count(&self) -> usize {
-        self.state.lock().unwrap().activity.len()
     }
 
     /// What the watch budget left out, if anything.
@@ -566,22 +556,6 @@ impl Drop for HotFileWatcher {
     }
 }
 
-/// Hot-file activity attributed to one ZFS pool.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct PoolHot {
-    /// Summed event rate of the pool's active files.
-    pub events_per_sec: f64,
-    /// Busiest files first, at most [`POOL_HOT_TOP`].
-    pub top: Vec<(PathBuf, f64)>,
-    /// Some mountpoint of the pool lies under a watched root. When false
-    /// the pool shows no activity because nothing is looking, not because
-    /// it is idle.
-    pub watched: bool,
-}
-
-/// Files listed per pool.
-pub const POOL_HOT_TOP: usize = 3;
-
 /// Mountpoints of ZFS datasets worth watching by default. `/` is left out:
 /// a root-on-ZFS install would otherwise watch the whole system, and
 /// `$HOME` beneath it is already a default root.
@@ -590,70 +564,6 @@ pub fn zfs_mount_roots(fs: &[crate::collect::FsTick]) -> Vec<PathBuf> {
         .filter(|f| f.fs_type == "zfs" && f.mount != "/")
         .map(|f| PathBuf::from(&f.mount))
         .collect()
-}
-
-/// Pool a dataset belongs to: `tank/data/db` → `tank`.
-fn pool_of(dataset: &str) -> &str {
-    dataset.split('/').next().unwrap_or(dataset)
-}
-
-/// Attribute hot paths to ZFS pools by the deepest mount each lies under,
-/// so a non-ZFS mount nested inside a dataset (or the reverse) is credited
-/// to the right filesystem.
-///
-/// A path that is the parent of another active path is skipped: a write to
-/// `/tank/db/x` also raises an event on `/tank/db`, and counting both
-/// would double the pool's rate.
-pub fn attribute_to_pools(
-    activity: &[(PathBuf, f64)],
-    fs: &[crate::collect::FsTick],
-    roots: &[PathBuf],
-) -> HashMap<String, PoolHot> {
-    let mut out: HashMap<String, PoolHot> = HashMap::new();
-    // Every pool with a mount gets an entry, so "idle" is distinguishable
-    // from "unknown".
-    for f in fs.iter().filter(|f| f.fs_type == "zfs") {
-        let mount = Path::new(&f.mount);
-        let covered = roots
-            .iter()
-            .any(|r| mount.starts_with(r) || r.starts_with(mount));
-        let e = out.entry(pool_of(&f.device).to_string()).or_default();
-        e.watched |= covered;
-    }
-    if out.is_empty() {
-        return out;
-    }
-
-    let mut parents: std::collections::HashSet<&Path> = std::collections::HashSet::new();
-    for (path, _) in activity {
-        for a in path.ancestors().skip(1) {
-            if !parents.insert(a) {
-                break; // everything above is already recorded
-            }
-        }
-    }
-
-    for (path, rate) in activity {
-        if parents.contains(path.as_path()) {
-            continue;
-        }
-        let owner = fs
-            .iter()
-            .filter(|f| path.starts_with(&f.mount))
-            .max_by_key(|f| Path::new(&f.mount).components().count());
-        let Some(owner) = owner.filter(|f| f.fs_type == "zfs") else {
-            continue;
-        };
-        let e = out.entry(pool_of(&owner.device).to_string()).or_default();
-        e.events_per_sec += rate;
-        e.top.push((path.clone(), *rate));
-    }
-    for e in out.values_mut() {
-        e.top
-            .sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-        e.top.truncate(POOL_HOT_TOP);
-    }
-    out
 }
 
 /// Install watches for `roots` into `state`, returning the watcher when
@@ -1185,6 +1095,47 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn a_steady_rate_is_shown_as_itself() {
+        // 30 changes a second used to read as about 200, and the "rate
+        // spike" insight, set at 20 a second, fired at 2.6.
+        let w = HotFileWatcher::start(&[]);
+        let path = PathBuf::from("/t/steady");
+        for _ in 0..60 {
+            for _ in 0..30 {
+                let mut s = w.state.lock().unwrap();
+                s.record(path.clone(), ActivityKind::Modified);
+            }
+            w.decay(Duration::from_secs(1));
+        }
+        let rate = w.top(1)[0].events_per_sec;
+        assert!((rate - 30.0).abs() < 0.1, "{rate}");
+        // Whatever the tick's length.
+        for _ in 0..60 {
+            for _ in 0..15 {
+                let mut s = w.state.lock().unwrap();
+                s.record(path.clone(), ActivityKind::Modified);
+            }
+            w.decay(Duration::from_millis(500));
+        }
+        let rate = w.top(1)[0].events_per_sec;
+        assert!((rate - 30.0).abs() < 0.1, "{rate}");
+        // And half of it is gone five seconds after the writes stop.
+        w.decay(Duration::from_secs(5));
+        let rate = w.top(1)[0].events_per_sec;
+        assert!((13.0..17.0).contains(&rate), "{rate}");
+    }
+
+    #[test]
+    fn a_new_file_is_listed_before_the_next_tick() {
+        let w = HotFileWatcher::start(&[]);
+        let mut s = w.state.lock().unwrap();
+        s.record(PathBuf::from("/t/new"), ActivityKind::Created);
+        drop(s);
+        assert!(w.top(1)[0].events_per_sec > 0.0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn the_plan_shares_the_budget_breadth_first_across_roots() {
         let deep = tree("deep", &["a/b/c/d/e", "a/b2", "x/y"]);
         let small = tree("small", &["one"]);
@@ -1335,6 +1286,7 @@ mod tests {
                     FileActivity {
                         path,
                         events_per_sec: rate,
+                        pending: 0,
                         total_events: total,
                         last_kind: ActivityKind::Modified,
                         last_seen: Instant::now(),
@@ -2408,72 +2360,8 @@ mod tests {
             mount: at.into(),
             device: dev.into(),
             fs_type: ty.into(),
-            size_bytes: 0,
-            used_bytes: 0,
-            avail_bytes: 0,
-            inode_pct: None,
-            is_removable: false,
-            is_system: false,
-            ro_image: false,
-            ignored: false,
+            ..Default::default()
         }
-    }
-
-    fn act(items: &[(&str, f64)]) -> Vec<(PathBuf, f64)> {
-        items.iter().map(|(p, r)| (PathBuf::from(p), *r)).collect()
-    }
-
-    #[test]
-    fn activity_lands_on_the_pool_that_owns_the_mount() {
-        let fs = vec![
-            mount("/dev/nvme0n1p2", "/", "ext4"),
-            mount("tank/data", "/tank/data", "zfs"),
-            mount("bpool/boot", "/boot", "zfs"),
-        ];
-        let roots = vec![PathBuf::from("/tank/data"), PathBuf::from("/boot")];
-        let a = act(&[
-            ("/tank/data/db.sqlite", 40.0),
-            ("/tank/data/log", 10.0),
-            ("/boot/grub/grubenv", 2.0),
-            ("/home/x/file", 99.0), // ext4: not a pool
-        ]);
-        let out = attribute_to_pools(&a, &fs, &roots);
-        assert_eq!(out["tank"].events_per_sec, 50.0);
-        assert_eq!(out["tank"].top[0].0, PathBuf::from("/tank/data/db.sqlite"));
-        assert_eq!(out["bpool"].events_per_sec, 2.0);
-        assert!(out["tank"].watched);
-    }
-
-    #[test]
-    fn a_parent_directory_event_is_not_counted_twice() {
-        let fs = vec![mount("tank/data", "/tank/data", "zfs")];
-        let roots = vec![PathBuf::from("/tank/data")];
-        let a = act(&[("/tank/data/db", 30.0), ("/tank/data/db/x", 30.0)]);
-        let out = attribute_to_pools(&a, &fs, &roots);
-        assert_eq!(out["tank"].events_per_sec, 30.0);
-        assert_eq!(out["tank"].top.len(), 1);
-    }
-
-    #[test]
-    fn the_deepest_mount_wins_over_an_enclosing_dataset() {
-        let fs = vec![
-            mount("tank/data", "/tank/data", "zfs"),
-            mount("/dev/sdb1", "/tank/data/usb", "ext4"),
-        ];
-        let roots = vec![PathBuf::from("/tank/data")];
-        let a = act(&[("/tank/data/usb/f", 5.0), ("/tank/data/g", 1.0)]);
-        let out = attribute_to_pools(&a, &fs, &roots);
-        assert_eq!(out["tank"].events_per_sec, 1.0);
-    }
-
-    #[test]
-    fn an_unwatched_pool_is_distinguished_from_an_idle_one() {
-        let fs = vec![mount("tank/data", "/tank/data", "zfs")];
-        let out = attribute_to_pools(&[], &fs, &[PathBuf::from("/home/x")]);
-        assert!(!out["tank"].watched);
-        let out = attribute_to_pools(&[], &fs, &[PathBuf::from("/tank")]);
-        assert!(out["tank"].watched);
-        assert_eq!(out["tank"].events_per_sec, 0.0);
     }
 
     #[test]

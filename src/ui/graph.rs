@@ -117,9 +117,9 @@ pub fn cycle() -> &'static str {
 
 /// Serializes tests (crate-wide) that mutate the process-wide graph style
 /// and restores whatever was active before. Crate-visible for the same
-/// reason `theme::exclusive_theme` is: `ui::braille`'s dispatcher also reads
-/// this global, and a second module racing this one would reintroduce the
-/// exact flake this exists to prevent.
+/// reason `theme::exclusive_theme` is: every drawing test reads this global,
+/// and a second module racing this one would reintroduce the exact flake this
+/// exists to prevent.
 #[cfg(test)]
 static ACTIVE_STYLE_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -172,6 +172,9 @@ pub struct GraphOpts {
     /// void until the ring fills. This is diskwatch's existing baseline
     /// behaviour and the default.
     pub baseline: bool,
+    /// Hang the plot from its top edge, for the lower half of a mirrored
+    /// graph.
+    pub flip: bool,
 }
 
 impl Default for GraphOpts {
@@ -181,6 +184,7 @@ impl Default for GraphOpts {
             bg: Color::Reset,
             terminal_palette: false,
             baseline: true,
+            flip: false,
         }
     }
 }
@@ -194,12 +198,14 @@ pub fn opts() -> GraphOpts {
         bg: theme.bg,
         terminal_palette: theme.name == "terminal",
         baseline: true,
+        flip: false,
     }
 }
 
 // ── Entry points ────────────────────────────────────────────────────────────
 
 /// Render `data` into `area`, auto-scaling the y-axis to the visible window.
+#[cfg(test)]
 pub fn render(buf: &mut Buffer, area: Rect, data: &[f64], color: Color, opts: GraphOpts) {
     let shown = area.width as usize * samples_per_column();
     let start = data.len().saturating_sub(shown);
@@ -207,8 +213,8 @@ pub fn render(buf: &mut Buffer, area: Rect, data: &[f64], color: Color, opts: Gr
     render_with_max(buf, area, data, max, color, opts);
 }
 
-/// Like [`render`], but with an explicit y-axis max — required when two
-/// charts must share a scale.
+/// Render `data` into `area` against a given y-axis max, so graphs side by
+/// side can share a scale.
 pub fn render_with_max(
     buf: &mut Buffer,
     area: Rect,
@@ -238,16 +244,16 @@ fn window(data: &[f64], want: usize) -> (&[f64], usize) {
 /// at the baseline to 1.0 at the top. The midpoint, so a one-row sparkline
 /// samples the middle of the gradient — the series colour — rather than
 /// its dim end.
-fn cell_height(cy: usize, h: usize) -> f32 {
-    ((h - cy) as f32 - 0.5) / h as f32
+fn cell_height(cy: usize, h: usize, flip: bool) -> f32 {
+    let up = if flip { cy + 1 } else { h - cy };
+    (up as f32 - 0.5) / h as f32
 }
 
 // ── bars ────────────────────────────────────────────────────────────────────
 
-// `pub(crate)`: the dense view's braille module reuses this exact glyph
-// ladder so its own bars-style rendering matches this one pixel-for-pixel
-// rather than drifting into a second, slightly different "bars" look.
-pub(crate) const BAR_GLYPHS: [char; 9] = [' ', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+const BAR_GLYPHS: [char; 9] = [' ', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+/// There are only two partial blocks that hang from the top.
+const HANGING_GLYPHS: [char; 9] = [' ', '▔', '▔', '▔', '▀', '▀', '▀', '█', '█'];
 
 fn render_bars(buf: &mut Buffer, area: Rect, data: &[f64], max: f64, base: Color, opts: GraphOpts) {
     let cell_w = area.width as usize;
@@ -268,11 +274,13 @@ fn render_bars(buf: &mut Buffer, area: Rect, data: &[f64], max: f64, base: Color
         let total_eighths = (normalized * cell_h as f64 * 8.0).round() as usize;
 
         for cy in 0..cell_h {
-            let from_bottom = cell_h - 1 - cy;
-            let eighths = total_eighths.saturating_sub(from_bottom * 8).min(8);
-            let glyph = if eighths > 0 {
+            let from_base = if opts.flip { cy } else { cell_h - 1 - cy };
+            let eighths = total_eighths.saturating_sub(from_base * 8).min(8);
+            let glyph = if eighths > 0 && opts.flip {
+                HANGING_GLYPHS[eighths]
+            } else if eighths > 0 {
                 BAR_GLYPHS[eighths]
-            } else if from_bottom == 0 && opts.baseline {
+            } else if from_base == 0 && opts.baseline && !opts.flip {
                 // Ground the chart so it reads as an empty axis rather
                 // than a rendering failure.
                 BAR_GLYPHS[1]
@@ -283,7 +291,7 @@ fn render_bars(buf: &mut Buffer, area: Rect, data: &[f64], max: f64, base: Color
             // so a bar darkens toward its base and brightens at its tip.
             let color = gradient
                 .as_ref()
-                .map_or(base, |g| g.at(cell_height(cy, cell_h)));
+                .map_or(base, |g| g.at(cell_height(cy, cell_h, opts.flip)));
             if let Some(cell) = buf.cell_mut((area.x + x as u16, area.y + cy as u16)) {
                 cell.set_char(glyph).set_fg(color).set_bg(opts.bg);
             }
@@ -337,8 +345,12 @@ fn render_dots(buf: &mut Buffer, area: Rect, data: &[f64], max: f64, base: Color
         for cy in 0..cell_h {
             let mut bits: u8 = 0;
             for (s, (l_dot, r_dot)) in BRAILLE_BIT[0].iter().zip(BRAILLE_BIT[1]).enumerate() {
-                // This pixel row's height, counted from 1 at the bottom.
-                let depth = pix_h - (cy * 4 + s);
+                // This pixel row's distance from the base, counted from 1.
+                let depth = if opts.flip {
+                    cy * 4 + s + 1
+                } else {
+                    pix_h - (cy * 4 + s)
+                };
                 if left >= depth {
                     bits |= 1 << l_dot;
                 }
@@ -352,7 +364,7 @@ fn render_dots(buf: &mut Buffer, area: Rect, data: &[f64], max: f64, base: Color
             let ch = char::from_u32(BRAILLE_BASE | bits as u32).unwrap_or(' ');
             let color = gradient
                 .as_ref()
-                .map_or(base, |g| g.at(cell_height(cy, cell_h)));
+                .map_or(base, |g| g.at(cell_height(cy, cell_h, opts.flip)));
             if let Some(cell) = buf.cell_mut((area.x + cx as u16, area.y + cy as u16)) {
                 cell.set_char(ch).set_fg(color).set_bg(opts.bg);
             }
@@ -602,6 +614,43 @@ fn lerp_u8(a: u8, b: u8, t: f32) -> u8 {
         .clamp(0.0, 255.0) as u8
 }
 
+// ── axis ────────────────────────────────────────────────────────────────────
+
+/// Mantissas of the axis ladder, at most 25% apart.
+///
+/// A sparse ladder (128 → 192) leaves the top braille row entirely unused,
+/// costing a quarter of a four-row graph. At ≤25% spacing a peak always lands
+/// in the top fifth of the axis — worst case exactly 1/1.25 = 80%.
+const MANTISSA: [f64; 13] = [
+    1.0, 1.25, 1.5, 1.8, 2.0, 2.5, 3.0, 3.5, 4.0, 5.0, 6.0, 7.0, 8.0,
+];
+
+/// Smallest ladder value at or above `v`, in whatever unit `v` is in.
+///
+/// There is deliberately no headroom fudge factor: multiplying the peak by a
+/// few percent before the lookup pushes it back down the axis, which is the
+/// one thing a tight ladder exists to prevent.
+pub fn nice_ceil(v: f64) -> f64 {
+    if !v.is_finite() || v <= 0.0 {
+        return MANTISSA[0];
+    }
+    // Decades from 1e-3 to 1e6 of the caller's unit. Called with MiB/s that is
+    // 1 KiB/s to 1 PiB/s — the ceiling has to be out of reach of real hardware,
+    // not of the fixtures. A ladder stopping at 2 GiB/s renders every drive
+    // faster than a single Gen4 NVMe as the same clipped slab.
+    let mut decade = 1e-3_f64;
+    while decade <= 1e6 {
+        for m in MANTISSA {
+            let c = m * decade;
+            if c >= v {
+                return c;
+            }
+        }
+        decade *= 10.0;
+    }
+    8e6
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -654,6 +703,39 @@ mod tests {
             fade: true,
             bg,
             ..GraphOpts::default()
+        }
+    }
+
+    #[test]
+    fn ladder_rungs_are_at_most_25_percent_apart() {
+        // The property the whole auto-scale rests on. A 28% rung — which the
+        // 1/1.25/1.6/2 ladder has at every third step — leaves part of the top
+        // braille row permanently unused.
+        let mut prev = MANTISSA[0];
+        for m in MANTISSA.iter().skip(1) {
+            assert!(
+                m / prev <= 1.2501,
+                "rung {prev} → {m} is {:.1}% apart",
+                (m / prev - 1.0) * 100.0
+            );
+            prev = *m;
+        }
+        // And across the decade boundary: 8 → 10.
+        assert!(10.0 / MANTISSA[MANTISSA.len() - 1] <= 1.2501);
+    }
+
+    #[test]
+    fn a_flipped_graph_hangs_from_the_top() {
+        let opts = GraphOpts {
+            flip: true,
+            baseline: false,
+            ..GraphOpts::default()
+        };
+        for style in [GraphStyle::Dots, GraphStyle::Bars] {
+            let buf = draw_scaled(style, Rect::new(0, 0, 1, 4), &[0.5; 2], 1.0, opts);
+            let drawn: Vec<bool> = (0..4).map(|y| symbol(&buf, 0, y) != " ").collect();
+            assert!(drawn[0], "{style:?}");
+            assert!(!drawn[3], "{style:?}");
         }
     }
 

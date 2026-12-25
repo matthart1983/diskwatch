@@ -1,156 +1,117 @@
-//! Insights tab — port of `dwRenderInsights`.
+//! Insights: every finding with its evidence, and what was checked and
+//! found to be fine.
 
+use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use ratatui::style::{Modifier, Style};
-use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph};
-use ratatui::Frame;
 
 use crate::app::App;
-use crate::insights::{Insight, Severity};
+use crate::ui::kit::{self, k, m, seg, t, tone, w, Seg};
 use crate::ui::palette as p;
 
-pub fn draw(f: &mut Frame, area: Rect, app: &App) {
-    let crit = app
-        .insights
-        .iter()
-        .filter(|i| i.sev == Severity::Crit)
-        .count();
-    let warn = app
-        .insights
-        .iter()
-        .filter(|i| i.sev == Severity::Warn)
-        .count();
-    let info = app
-        .insights
-        .iter()
-        .filter(|i| i.sev == Severity::Info)
-        .count();
-
-    let header_line = Line::from(vec![
-        Span::raw(" "),
-        Span::styled(
-            "\u{25cf} ",
-            Style::default().fg(if crit > 0 {
-                p::red()
-            } else if warn > 0 {
-                p::yellow()
-            } else {
-                p::cyan()
-            }),
-        ),
-        Span::styled(
-            format!("{} active", app.insights.len()),
-            Style::default().fg(p::fg()).add_modifier(Modifier::BOLD),
-        ),
-        Span::raw("  "),
-        Span::styled(
-            format!("{} crit  {} warn  {} info", crit, warn, info),
-            Style::default().fg(p::dim()),
-        ),
-    ]);
-    f.render_widget(
-        Paragraph::new(header_line).style(Style::default().bg(p::bg())),
-        Rect {
-            x: area.x,
-            y: area.y,
-            width: area.width,
-            height: 1,
-        },
-    );
-
-    // Each card is 6 rows tall. On a healthy system there's often just one —
-    // pinning it to the top would leave most of a tall terminal blank below
-    // a single card, which reads as broken rather than calm. Centering the
-    // whole block (cards + disclaimer) in the space below the header fixes
-    // that without padding it with anything that isn't real information.
-    let content_top = area.y + 2;
-    let max_y = area.y + area.height;
-    let available = max_y.saturating_sub(content_top);
-    let shown = app.insights.len().min((available / 6) as usize);
-    let disclaimer_fits = available > shown as u16 * 6;
-    let content_h = shown as u16 * 6 + u16::from(disclaimer_fits);
-
-    let mut y = content_top + (available.saturating_sub(content_h)) / 2;
-    for ins in app.insights.iter().take(shown) {
-        draw_card(
-            f,
-            Rect {
-                x: area.x,
-                y,
-                width: area.width,
-                height: 6,
-            },
-            ins,
-        );
-        y += 6;
+pub fn draw(buf: &mut Buffer, area: Rect, app: &App) {
+    let findings = &app.model.findings;
+    let checks = &app.model.checks;
+    if findings.is_empty() {
+        fine(buf, area, app);
+        return;
     }
-
-    if disclaimer_fits {
-        f.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                "  Insights are read-only suggestions   they never modify devices, volumes, or filesystems.",
-                Style::default().fg(p::dim()),
-            )))
-            .style(Style::default().bg(p::bg())),
-            Rect {
-                x: area.x,
-                y,
-                width: area.width,
-                height: 1,
-            },
-        );
+    // Lines each finding needs at this width.
+    let cells = area.width.saturating_sub(7) as usize;
+    let bodies: Vec<Vec<String>> = findings
+        .iter()
+        .map(|f| f.body.iter().flat_map(|l| wrap(l, cells)).collect())
+        .collect();
+    let heights: Vec<u16> = bodies.iter().map(|b| b.len() as u16 + 2).collect();
+    let want = heights.iter().sum::<u16>() + 1 + u16::from(area.height > 24);
+    let below = checks.len() as u16 + 2;
+    // The findings give way last: the checks shrink, then go.
+    let least = if area.height >= 24 { below.min(6) } else { 0 };
+    let (now, rest) = kit::top(area, want.max(5).min(area.height.saturating_sub(least)));
+    let (now, rest) = if rest.height < 4 {
+        (area, Rect::default())
+    } else {
+        (now, rest)
+    };
+    let sel = app.finding.min(findings.len() - 1);
+    let title = if findings.len() == 1 {
+        "1".to_string()
+    } else {
+        format!("{}, worst first", findings.len())
+    };
+    let r = kit::panel(buf, now, &[w("now")], &[m(title)]);
+    let first = kit::scroll(sel, &heights, r.height + 1);
+    let mut dy = u16::from(heights.iter().sum::<u16>() < r.height);
+    for (i, f) in findings.iter().enumerate().skip(first) {
+        if dy >= r.height {
+            break;
+        }
+        let to = f.target.tab().label();
+        let go: Vec<Seg> = if i == sel {
+            vec![k("Enter"), m(format!(" {to}"))]
+        } else {
+            vec![m(to)]
+        };
+        let head = [
+            seg("\u{25cf}", tone(f.sev.tone())),
+            w(format!("  {}", f.title)),
+        ];
+        kit::line(buf, r, dy, &head, &go);
+        for (q, l) in bodies[i].iter().enumerate() {
+            kit::line(buf, r, dy + 1 + q as u16, &[t(format!("   {l}"))], &[]);
+        }
+        if i == sel {
+            kit::select(buf, r, dy, heights[i] - 1);
+        }
+        dy += heights[i];
+    }
+    if first > 0 || dy > r.height + 1 {
+        kit::foot(buf, now, &[m("\u{2191}\u{2193} for the rest")]);
+    }
+    if rest.height > 0 {
+        fine(buf, rest, app);
     }
 }
 
-fn draw_card(f: &mut Frame, area: Rect, ins: &Insight) {
-    let (sev_color, sev_bg) = match ins.sev {
-        Severity::Crit => (p::red(), p::err_bg()),
-        Severity::Warn => (p::yellow(), p::warn_bg()),
-        Severity::Info => (p::cyan(), p::ok_bg()),
-    };
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(sev_color).bg(p::bg()))
-        .style(Style::default().bg(p::bg()));
-    let inner = block.inner(area);
-    f.render_widget(block, area);
-
-    let mut lines: Vec<Line<'static>> = Vec::new();
-    let header = Line::from(vec![
-        Span::raw(" "),
-        Span::styled(
-            format!(" {} ", ins.sev.label()),
-            Style::default()
-                .fg(sev_color)
-                .bg(sev_bg)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::raw("  "),
-        Span::styled(
-            ins.title.clone(),
-            Style::default()
-                .fg(p::br_white())
-                .add_modifier(Modifier::BOLD),
-        ),
-    ]);
-    lines.push(header);
-
-    for (i, b) in ins.body.iter().enumerate().take(3) {
-        let color = if i == 0 { p::fg() } else { p::dim() };
-        lines.push(Line::from(Span::styled(
-            format!(" {}", b),
-            Style::default().fg(color),
-        )));
+fn wrap(text: &str, cells: usize) -> Vec<String> {
+    let mut out: Vec<String> = vec![String::new()];
+    for word in text.split_whitespace() {
+        let line = out.last_mut().expect("starts with one");
+        let have = crate::ui::format::cells(line);
+        if have > 0 && have + 1 + crate::ui::format::cells(word) > cells.max(10) {
+            out.push(word.to_string());
+        } else {
+            if have > 0 {
+                line.push(' ');
+            }
+            line.push_str(word);
+        }
     }
-    if !ins.suggested_tab.is_empty() {
-        lines.push(Line::from(Span::styled(
-            format!(" \u{2192} open [{}] tab", ins.suggested_tab),
-            Style::default().fg(p::cyan()),
-        )));
+    out
+}
+
+fn fine(buf: &mut Buffer, area: Rect, app: &App) {
+    let checks = &app.model.checks;
+    let r = kit::panel(buf, area, &[w("checked and fine")], &[]);
+    let top = u16::from(r.height > checks.len() as u16);
+    if checks.is_empty() {
+        kit::line(buf, r, 0, &[m("Nothing could be checked yet.")], &[]);
     }
-    f.render_widget(
-        Paragraph::new(lines).style(Style::default().bg(p::bg())),
-        inner,
-    );
+    let cells = r.width.saturating_sub(18) as usize;
+    let mut dy = top;
+    for c in checks {
+        let mark = if c.ok == Some(true) {
+            seg("\u{2713} ", p::green())
+        } else {
+            t("  ")
+        };
+        let label = [mark, t(format!("{:<16}", c.what))];
+        kit::line(buf, r, dy, &label, &[]);
+        let room = r.height.saturating_sub(dy) as usize;
+        let lines = wrap(&c.text, cells);
+        let text = kit::split(r, 18).1;
+        for l in lines.iter().take(room.min(2)) {
+            kit::line(buf, text, dy, &[m(l.clone())], &[]);
+            dy += 1;
+        }
+    }
 }

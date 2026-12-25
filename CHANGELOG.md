@@ -5,6 +5,77 @@ Changes from 0.7.1 on. Earlier releases are on the
 
 ## [Unreleased]
 
+## [0.8.0-rc.1] - 2026-12-25
+
+A release candidate for the redesign. It has been run on Linux only: on
+macOS and Windows it builds and passes the tests, but nobody has looked at
+it there yet. The demo GIFs still show 0.7.
+
+### Redesign
+
+- Every screen opens with a verdict: what is wrong, worst first, or "all
+  good" and what that covers. Overview lists what needs attention, and
+  Enter goes to the drive or volume behind it.
+- Six tabs instead of eight. Devices and SMART are now Drives; Volumes and
+  FS are now Volumes; Hot Files is Files. They are numbered 1 to 6, so IO
+  is now `4`, Files `5` and Insights `6`. The old names still work for
+  `--tab` and in the config file.
+- Drives says in words what the SMART counts mean and what to do. A drive
+  in a mirror has its write waits drawn beside the other half's, which get
+  the same writes.
+- Volumes draws what each filesystem sits on, down to the drives, and names
+  the programs writing to it.
+- IO gives each working drive a band: traffic, on a scale they all share,
+  beside how long its requests waited.
+- Files groups files under the program writing them, with bytes measured
+  per program. `g` lists the files alone. Files held in memory are marked.
+- Insights also lists what was checked and found to be fine.
+- Dense and Lite are redrawn on the same parts. `/` finds a file or program
+  from any tab, in every view.
+- Reads are blue and writes magenta everywhere. Cyan is only for keys.
+
+### Added
+
+- Drive health on Linux without root or smartctl, from UDisks, and SSD
+  temperatures from the kernel.
+- How full each volume was, once an hour for a week, and each drive's
+  bad-sector counts when they change, in one small file. `history = false`
+  or `--no-config` keeps nothing. See the
+  [reference](docs/REFERENCE.md#how-full-and-when).
+- An insight for a mirror held back by one slow drive.
+- USB SSDs that say they aren't removable are recognised as USB.
+
+### Changed
+
+- A volume is critical from 95% full, not 90%. One that will be full within
+  a day is mentioned from half full.
+- Not carried over: requests per second and mean request size, the seven
+  bucket latency histogram (now five bands a drive), `f` to filter volumes
+  by kind, and hot files per ZFS pool.
+
+### Fixed
+
+- A drive with sectors it can't read is now shown as one. It read "ok"
+  everywhere, because the drive's own verdict still said passed and the
+  SMART table's warning compared two values that can never differ that way
+  round. The raw counts of attributes 5, 187, 197 and 198 now decide:
+  unreadable sectors are red in every view and a CRIT insight, and past
+  damage the drive has dealt with is amber and a WARN.
+- An mdraid array or ZFS pool running without all its drives raises a CRIT
+  insight. Only the Volumes tab said so.
+- Dense and Lite counted dm and md devices on top of the disks beneath
+  them, so 10 MB/s to an encrypted disk was shown as 20. The Overview AGG
+  IO graph did the same.
+- Hot Files rates were about 7.7 times too high: a file changed 30 times a
+  second read as about 200. The "rate spike" insight now fires at the 20 a
+  second it names.
+- Disks in an mdraid mirror showed half of what they hold. Members now get
+  their real share for RAID 1, 4, 5, 6 and 10.
+- The IO tab showed the first four devices by name, which could leave out
+  the busy one. It now shows as many as fit, disks before the devices
+  stacked on them, and the busiest when there isn't room for all.
+- Dense no longer counts a drive it never read as passed.
+
 ## [0.7.3] - 2026-12-06
 
 ### SMART

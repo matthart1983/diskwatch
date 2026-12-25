@@ -2,65 +2,95 @@
 
 [Back to the README](../README.md). Detailed views, controls, configuration and measurement limits.
 
+## Verdict
+
+The line under the tabs is the same in every view: what is wrong, worst first, or "all
+good" with what that covers. A drive nobody could read is never called healthy. On a tab
+that explains one of the findings, that finding comes first.
+
 ## Dense
 
 ```bash
 diskwatch --dense
 ```
 
-Six boxes, one screen, no chrome rows — every keybind, sort state and page counter lives in
-a box border.
+Six numbered boxes on one screen. A number fills the screen with its box, and the same
+number or `Esc` brings the rest back.
 
 | Box | Shows |
 |---|---|
-| **io** | Mirrored read/write throughput on a shared time axis. Peak, average, iops split by direction, mean request size, utilisation, await, p99. |
-| **devices** | Per-device read/write, utilisation, size, type, 48s sparkline. Stacked devices (md, dm, LVM, LUKS) and zram are listed but excluded from totals. |
-| **latency** | Sampled IO latency histogram, seven buckets from `<0.1ms` to `>50ms`, with p50/p95/p99 and the share of ops past 10 ms. Bars are coloured by bucket, not by count, so the tail is visible before it fills. |
-| **volumes** | Capacity meters with a days-to-full projection from observed growth. Silent when a volume is flat or shrinking. |
-| **smart** | Health, wear, host writes, temperature, spare. |
-| **files** | Busiest paths by event rate, with the process holding each one. Filter with `/`, sort with `s`. |
+| **io** | Read traffic over write traffic, all drives together, on one time axis |
+| **drives** | Read, write, how busy, the usual wait and the slowest 1% |
+| **wait, by drive** | What share of each drive's requests waited under 1 ms, 1 to 10, 10 to 50, 50 to 100 and over 100 |
+| **volumes** | How full, how much is free, and the time left when something is filling it |
+| **health** | Each drive's state, temperature and age, worst first |
+| **files, by program** | Bytes a second per program and changes a second per file |
 
-Falls back to a compact screen below 104×32, keeping the mirror and the percentiles.
+Below 110×30 the boxes stack in one column and the ones that don't fit are left out. Their
+numbers still open them.
 
 ## Tabs
 
 <p align="center">
-  <img src="../demo.gif" alt="DiskWatch — Overview, Devices, Volumes, FS, IO, SMART, Hot Files, Insights" width="800">
+  <img src="../demo.gif" alt="DiskWatch tabs" width="800">
 </p>
 
-| # | Tab | Shows | Replaces |
+| Key | Tab | Shows | Replaces |
 |---|---|---|---|
-| 1 | Overview | KPI tiles, device summary, aggregate IO, capacity bar | — |
-| 2 | Devices | model, firmware, serial, used %, SMART, per-device detail | `lsblk`, `nvme list`, `diskutil list`, `hdparm -I` |
-| 3 | Volumes | APFS containers + roles; mdraid members, `[UUUU]` state, resync progress; ZFS pools, vdevs and member health; LVM volume groups with their LVs (thin pool and snapshot usage, RAID sync, health) and PVs | `lvs`, `vgs`, `pvs`, `mdadm --detail`, `diskutil apfs list`, `zpool list -v` |
-| 4 | FS | mounts with usage bars, thresholds, system/user/removable | `df -h`, `df -i`, `mount`, `findmnt` |
-| 5 | IO | per-device throughput, 48s sparkline, p50/p99 read and write | `iostat -x 1` |
-| 6 | SMART | full NVMe/ATA attribute tables when `smartctl` is present | `smartctl -H -A`, `nvme smart-log` |
-| 7 | Hot Files | paths by event rate (FSEvents / inotify), with the process holding each one | `fatrace`, `fs_usage`, `lsof` |
-| 8 | Insights | capacity, SMART, wear, temperature, latency and hot-file anomalies; LVM VGs missing a PV, unhealthy LVs, thin pools and snapshots filling | — |
+| 1 | Overview | what needs attention, drives, traffic, space, the programs writing | — |
+| 2 | Drives | health in plain words with the counts behind it, the wait graph beside the other half of a mirror, the raw SMART table | `lsblk`, `smartctl -H -A`, `nvme smart-log` |
+| 3 | Volumes | each filesystem and what it sits on: mdraid with resync progress, LUKS, LVM, ZFS pools and vdevs, APFS containers, down to the drives; space used over time; who is writing there | `df -h`, `lsblk`, `lvs`, `mdadm --detail`, `diskutil apfs list`, `zpool list -v` |
+| 4 | IO | traffic for each working drive on one shared scale, beside its waits | `iostat -x 1` |
+| 5 | Files | programs by measured bytes, with the files under them by how often they change | `fatrace`, `fs_usage`, `lsof` |
+| 6 | Insights | every finding with its evidence, then what was checked and is fine | — |
+
+### Drive health
+
+A drive's own verdict usually stays "passed" until very late, so diskwatch also reads the
+raw counts. Sectors it can't read (197, 198) are red whatever the verdict says. Sectors it
+has replaced (5) and reads that failed (187) are amber: they only matter if they keep
+rising, so the counts are recorded and the Drives tab says how much they have risen since
+diskwatch first saw the drive.
+
+On Linux the figures come from `smartctl` when it can read the drive, which needs root, and
+from UDisks otherwise, which most desktops run and which needs neither. The kernel supplies
+SSD temperatures. A hard disk's isn't asked for between readings, because that would keep it
+from sleeping.
+
+### How full, and when
+
+Growth is measured over the last ten minutes and needs one minute to start. A volume filling
+within the week has its time left in amber, at the present rate. How full each volume was is
+also kept on disk, once an hour for a week, so the Volumes graph can go back further than
+this session: `history.tsv` in `~/.local/state/diskwatch` (`$XDG_STATE_HOME` if set),
+`~/Library/Application Support/diskwatch` or `%LOCALAPPDATA%\diskwatch`. It also holds each
+drive's counts when they change. `history = false` in the config file keeps nothing, and so
+does `--no-config`.
 
 ### Who is writing that file
 
-Neither inotify nor FSEvents carries a pid, so the Hot Files PROCESS column is a join,
-not a measurement: diskwatch reads per-process byte rates (`/proc/<pid>/io`, `proc_pidinfo`)
+Bytes per program are measured. Which files they went to isn't: neither inotify nor
+FSEvents carries a pid, so putting a file under a program is a join. diskwatch reads per-process byte rates (`/proc/<pid>/io`, `proc_pidinfo`)
 and open file descriptors (`/proc/<pid>/fd`, `PROC_PIDLISTFDS`), then names the busiest
-process holding each hot path open. A holder doing no IO at the moment is still named,
-dimmed. diskwatch leaves itself out. Two limits, both stated on the tab rather than buried
-here:
+process holding each hot path open. A holder doing no IO at the moment is still named.
+Files no program was seen holding are listed last, under "program not seen". diskwatch leaves
+itself out. Two limits, both stated on the tab rather than buried here:
 
 - **It is sampled every 2s.** A writer that opens, writes and closes between two samples
   is missed. Compilers, `git` and package managers are the usual casualties.
-- **Unprivileged it sees only your uid.** The banner counts the processes it could not
-  read, so a mostly-empty column says why instead of looking broken. `sudo diskwatch`
+- **Unprivileged it sees only your uid.** The tab counts the programs it could not
+  read, so a short list says why instead of looking broken. `sudo diskwatch`
   attributes the rest.
 
 Getting an exact pid per event needs fanotify with `FAN_REPORT_PID` or eBPF, both root.
 diskwatch runs as you, so it infers instead and shows its working.
 
 Activity means a change: a create, write, removal, rename or metadata change. Opening or
-reading a file isn't one, so listing a tree or reading a log leaves Hot Files quiet. inotify
+reading a file isn't one, so listing a tree or reading a log leaves the list quiet. inotify
 reports opens and FSEvents doesn't, and counting them on Linux put diskwatch's own
 directory walks in the list.
+
+Files on a tmpfs, such as `/tmp` on Fedora, are marked "memory": they never reach a drive.
 
 ### ZFS pools
 
@@ -69,7 +99,7 @@ reads each pool's layout from `zpool list -v` instead of the mount table. That n
 root. Each disk gets what it physically holds of its pool's `ALLOC`. Every member of a
 mirror holds the whole vdev, raidz and dRAID members hold an even share, and cache and
 spare devices hold nothing. A pool mirrored over two disks shows its allocation on both,
-because both hold it, so the Overview's capacity totals are raw bytes on disk rather than
+because both hold it, so what a drive holds is raw bytes on disk rather than
 usable space. A pool counts once however many of its datasets are mounted. If `zpool`
 fails or takes more than 2s to answer, diskwatch keeps the pools from the last listing that
 worked and the Volumes tab says they're out of date. If it has never answered, or isn't
@@ -87,10 +117,10 @@ sysfs shows them only as internal sub-devices. LVs on dm-crypt list the crypt de
 diskwatch --lite
 ```
 
-80×24, six keys, no tabs: read and write throughput, a capacity line that answers *how long
-have I got*, and the busiest files. `↵` opens a detail block naming the process holding the
-selected file; above 99 columns that becomes a PROCESS column of its own. Sized for a tmux split or an SSH session to a NAS. Same
-grid and keys as [`netwatch --lite`](https://github.com/matthart1983/netwatch).
+One calm screen with no tabs: the verdict, traffic, how full each volume is with the time
+left, every drive's health, and a line per program that is writing. `Enter` shows more about
+the selected one. Blank lines and extra rows go first in a small terminal, so it suits a tmux
+split or an SSH session to a NAS.
 
 ## Install
 
@@ -108,8 +138,8 @@ Marvell Kirkwood NAS boxes (e.g. Iomega ix2-dl) running Debian. Windows x86_64 b
 are also available; extract the archive and run `diskwatch-windows-x86_64.exe`.
 
 No system dependencies on Linux. macOS uses the preinstalled `ioreg`, `diskutil` and
-`system_profiler`. Optional: `smartmontools` for full SMART attribute tables; without it the
-SMART tab falls back to the basic verified/failing flag.
+`system_profiler`. Optional: `smartmontools` for full SMART attribute tables. Without it the
+Drives tab has UDisks to go on (Linux) or the basic verified/failing flag (macOS).
 
 Nix and Arch packages are maintained by community packagers — file packaging issues with
 them, diskwatch bugs here. [Repology](https://repology.org/project/diskwatch/versions) shows
@@ -132,19 +162,22 @@ Rust 1.95+.
 
 | Key | Action |
 |---|---|
-| `1`–`8` | Switch tabs |
+| `1`–`6` | Switch tabs. In Dense, `1`–`6` fill the screen with a box |
 | `←` `→` `h` `l` / `Shift+Tab` `Tab` | Previous / next tab (Full view) |
 | `V` | Cycle view: full → lite → dense |
 | `L` | Jump straight to Lite |
-| `↑` `↓` `j` `k` | Move selection |
-| `/` | Filter files (Lite, Dense) |
-| `s` | Cycle file sort (Dense) |
-| `f` / `F` | Volumes: filter by kind (all, apfs, mdraid, zfs, lvm), skipping kinds not present |
+| `↑` `↓` `j` `k` `PgUp` `PgDn` `Home` `End` | Move the selection |
+| `Enter` | Go to the drive or volume behind a finding; open the raw table (Drives) or details (files) |
+| `/` | Find a file or program, from any tab |
+| `s` | Change the order (Files, IO, Lite, Dense) |
+| `g` | Files: group by program, or list files alone |
 | `p` | Pause / resume |
 | `,` | Settings — columns, temperature unit, SMART interval, theme, view. `S` saves them |
-| `r` | Force a SMART refresh |
+| `r` | Read drive health again now |
+| `+` `-` `0` | Read it less often, more often, or at the default five minutes |
 | `?` | Help |
-| `q` / `Esc` / `Ctrl-C` | Quit |
+| `Esc` | Close what is open, one thing at a time, then quit |
+| `q` / `Ctrl-C` | Quit |
 
 The full view needs a terminal of at least 40×12 and says so below that. Lite and Dense draw at any size.
 
@@ -160,7 +193,7 @@ The full view needs a terminal of at least 40×12 and says so below that. Lite a
 | `--graph` | `dots` (default) for btop-style braille, or `bars` for fonts without braille |
 | `--graph-fade` | btop's gradient: each part of a chart coloured by its height. On by default |
 | `--no-graph-fade` | Turn the gradient off, for one flat colour per chart |
-| `--watch PATH` | Watch this path in Hot Files **instead of** the defaults. Repeatable |
+| `--watch PATH` | Watch this path in the Files tab **instead of** the defaults. Repeatable |
 | `--watch-add PATH` | Watch this path **in addition to** the defaults. Repeatable |
 | `--config PATH` | Read this config file instead of the default location |
 | `--no-config` | Ignore any config file and run on built-in defaults |
@@ -206,20 +239,23 @@ anything else you wrote are left as they are.
 ```toml
 theme = "nord"
 view = "dense"
-tab = "hot"
+tab = "files"
 smart_interval_secs = 60
 temp_unit = "fahrenheit"
 columns = ["size", "free", "used_pct", "temp", "smart"]
 
-# Hot Files roots. Replaces the defaults ($HOME plus the OS log and tmp dirs).
+# Files to watch. Replaces the defaults ($HOME plus the OS log and tmp dirs).
 watch_paths = ["~/src", "/var/log"]
 # ...or keep the defaults and add to them.
 extra_watch_paths = ["/srv/data"]
 
 # Read-only images (squashfs, AppImage, ISO) are always full: they show dimmed
-# as "RO image" and never raise capacity alerts. Ignore more of your own.
+# and never raise capacity alerts. Ignore more of your own.
 ignore_fs_types = ["nfs"]
 ignore_mounts = ["/mnt/backup"]
+
+# Keep a week of space readings and the drives' bad-sector counts. See "How full, and when".
+history = true
 ```
 
 **Precedence: CLI flag > environment variable > config file > built-in default.** A flag
@@ -235,7 +271,7 @@ it accepts is also valid TOML.
 
 ### Watch paths
 
-The Hot Files tab watches `$HOME` plus the OS log and tmp directories by default. To point
+The Files tab watches `$HOME` plus the OS log and tmp directories by default. To point
 it somewhere else, in descending precedence:
 
 ```
@@ -249,7 +285,7 @@ watch of its own, from a per-user pool (`fs.inotify.max_user_watches`) that edit
 and sync tools share. diskwatch takes at most a quarter of that pool, and never more than
 65,536 directories. It walks all the roots together, level by level, so the top of each
 root is watched before the depths of any one. An eighth of the budget is kept for
-directories made after startup. When the limit stops it short, the Hot Files tab says which
+directories made after startup. When the limit stops it short, the Files tab says which
 roots aren't watched all the way down, and `--diag` shows the numbers. Unreadable
 directories are skipped and counted rather than failing the root.
 
@@ -264,39 +300,37 @@ doesn't exist is named too, and doesn't stop the others being watched.
 | Device model / serial / firmware | ✅ `system_profiler` + IOKit | ✅ `/sys/block/*/device/*` |
 | Per-device used bytes | ✅ via APFS container map | ✅ summed from mounts, plus ZFS pool `ALLOC` |
 | Read/write byte rates, split | ✅ IOKit `Statistics` | ✅ `/proc/diskstats` 5/9 |
-| Read/write iops, split | ✅ IOKit `Operations` | ✅ `/proc/diskstats` 4/8 |
-| Avg per-op latency | ✅ `Total Time / Operations` | ✅ `/proc/diskstats` 6/10 |
-| p50 / p99 latency | ✅ tick-averaged over 60s | ✅ tick-averaged over 60s |
-| Latency histogram, 7 buckets | ✅ tick means weighted by ops | ✅ tick means weighted by ops |
-| True per-op p99 | ❌ needs IOReport entitlement | ❌ needs eBPF biolatency |
-| Device utilisation (%util) | ❌ IOKit has no busy-time counter | ✅ `/proc/diskstats` 13 |
-| Requests in flight | ❌ not exposed by IOKit | ✅ `/proc/diskstats` 12 |
-| SMART attributes | ✅ `smartctl` if installed | ✅ `smartctl` if installed, as root |
+| Usual wait and slowest 1% | ✅ IOKit `Total Time / Operations`, sampled over 2 min | ✅ `/proc/diskstats` 6/10, sampled over 2 min |
+| Share of requests per wait band | ✅ sample means weighted by requests | ✅ sample means weighted by requests |
+| True per-request timing | ❌ needs IOReport entitlement | ❌ needs eBPF biolatency |
+| Busy | ❌ IOKit has no busy-time counter | ✅ `/proc/diskstats` 13 |
+| SMART attributes | ✅ `smartctl` if installed | ✅ `smartctl` as root, or UDisks |
+| What a volume sits on | ✅ APFS container and drive | ✅ md, LUKS, LVM, ZFS, btrfs and bcachefs members |
 | Volumes — APFS / mdraid | ✅ `diskutil apfs list` | ✅ `/proc/mdstat` |
 | Volumes — ZFS | ⏳ deferred | ✅ `zpool list -v`, no root needed |
 | Volumes — LVM | — | ✅ `vgs`/`lvs`/`pvs` as root; active LVs from sysfs otherwise |
-| Hot files — paths | ✅ FSEvents | ✅ inotify |
-| Hot files — bytes / pid | ❌ needs root or entitlement | ❌ needs eBPF biosnoop |
+| Files — paths | ✅ FSEvents | ✅ inotify |
+| Files — bytes / pid | ❌ needs root or entitlement | ❌ needs eBPF biosnoop |
+| Programs — bytes written | ✅ `proc_pidinfo`, your own without root | ✅ `/proc/<pid>/io`, your own without root |
 | Capacity growth + time-to-full | ✅ 10-min usage window | ✅ 10-min usage window |
 
-Anything a platform can't measure renders `--` and keeps its column, so the layout never
-shifts between machines. Two consequences worth knowing:
+Anything a platform can't measure shows as `--` or says it isn't measured. Worth knowing:
 
-- **macOS reports no utilisation.** IOKit counts service time, not time-with-IO-in-flight,
-  which on a deep-queue NVMe exceeds wall clock. Dense sorts devices by throughput there and
-  says so in its own border.
+- **macOS reports no busy figure.** IOKit counts service time, not time with IO in flight,
+  which on a deep-queue NVMe exceeds wall clock. Drives are ordered by traffic there.
 - **A sleeping disk isn't woken.** SMART polls pass `smartctl -n standby`, so an ATA or
-  SCSI disk in standby is skipped and keeps its last reading, marked "standby". smartctl
+  SCSI disk in standby is skipped and keeps its last reading. smartctl
   warns that working out the device type can still wake some disks; that hasn't been
   tried on a spinning disk yet.
-- **The latency histogram samples.** Each 200 ms tick contributes its op count to the bucket
-  holding that tick's mean service time. It shows a sustained slow stretch; it smears a lone
-  50 ms outlier into whatever its tick averaged.
+- **Waits are sampled.** Each 200 ms sample counts with its number of requests, at that
+  sample's mean time. It shows a sustained slow stretch and smears a lone 50 ms outlier into
+  whatever its sample averaged.
 
 ## Anti-goals
 
 - **Not multi-host.** Use NetWatch Cloud for a fleet view.
-- **Not a daemon.** No background collector, no persisted DB.
+- **Not a daemon.** No background collector. The only thing kept is one small text file, and only while
+  diskwatch runs.
 - **Not a cleaner.** It surfaces what's eating disk; it deletes nothing.
 - **Not a backup product.** Snapshots are observed, not authored.
 - **Not a benchmark.** It measures what's happening, not what's possible.

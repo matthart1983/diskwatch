@@ -61,6 +61,7 @@ pub const KNOWN_KEYS: &[&str] = &[
     "extra_watch_paths",
     "ignore_fs_types",
     "ignore_mounts",
+    "history",
 ];
 
 /// Column spellings accepted by the `columns` key, in table order.
@@ -97,6 +98,8 @@ pub struct Config {
     pub ignore_fs_types: Vec<String>,
     /// Mount points to leave out of capacity alerts. Exact match.
     pub ignore_mounts: Vec<String>,
+    /// Whether to keep a week of space readings on disk.
+    pub history: Option<bool>,
     /// The file these settings came from, or `None` if no file was found.
     /// The settings overlay shows it so the answer to "where do I change
     /// this?" is on screen rather than in the README.
@@ -279,6 +282,10 @@ impl Config {
                 Some(items) => self.ignore_mounts = items,
                 None => self.warn(line, &format!("`{key}` expects an array of strings")),
             },
+            "history" => match parse_bool(value) {
+                Some(b) => self.history = Some(b),
+                None => self.warn(line, &format!("`{key}` expects true or false")),
+            },
             other => self.warn(
                 line,
                 &format!(
@@ -356,11 +363,12 @@ pub fn default_file_contents() -> String {
          # always reports Celsius; this governs the display layer only.\n\
          temp_unit = \"celsius\"\n\
          \n\
-         # Columns shown in the Overview tab's DEVICES table, in table order:\n\
+         # Optional columns: size, free and used_pct in the Volumes table, temp\n\
+         # and smart in the Overview's drives table. All of them:\n\
          # {}.\n\
          columns = [{}]\n\
          \n\
-         # Paths the Hot Files tab watches, replacing the defaults ($HOME plus\n\
+         # Paths the Files tab watches, replacing the defaults ($HOME plus\n\
          # the OS log and tmp directories). A leading ~ expands to $HOME.\n\
          # Each entry is watched recursively, so on Linux a large tree can\n\
          # exhaust fs.inotify.max_user_watches — diskwatch says so if it does.\n\
@@ -374,7 +382,13 @@ pub fn default_file_contents() -> String {
          # so they are shown dimmed and never raise capacity alerts. Add more\n\
          # filesystem types or mount points to leave out of alerts the same way.\n\
          # ignore_fs_types = [\"nfs\"]\n\
-         # ignore_mounts = [\"/mnt/backup\"]\n",
+         # ignore_mounts = [\"/mnt/backup\"]\n\
+         \n\
+         # Keep how full each volume was, once an hour for a week, and each\n\
+         # drive's bad-sector counts when they change. One small text file:\n\
+         # history.tsv in ~/.local/state/diskwatch, ~/Library/Application\n\
+         # Support/diskwatch or %LOCALAPPDATA%\\diskwatch.\n\
+         history = true\n",
         ui::theme::THEME_NAMES.join(", "),
         ui::theme::DEFAULT_THEME,
         ui::graph::GRAPH_STYLE_NAMES.join(", "),
@@ -818,7 +832,7 @@ ignore_mounts = [\"/mnt/backup\"]
         assert_eq!(cfg.graph.as_deref(), Some("dots"));
         assert_eq!(cfg.graph_fade, Some(true));
         assert_eq!(cfg.view, Some(ViewMode::Dense));
-        assert_eq!(cfg.tab, Some(TabId::Hot));
+        assert_eq!(cfg.tab, Some(TabId::Files));
         assert_eq!(cfg.smart_interval_secs, Some(30));
         assert_eq!(cfg.refresh_interval_ms, Some(2000));
         assert_eq!(cfg.temp_unit, Some(TempUnit::Fahrenheit));

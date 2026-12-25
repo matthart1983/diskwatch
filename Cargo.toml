@@ -1,9 +1,9 @@
 [package]
 name = "diskwatch"
-version = "0.7.3"
+version = "0.8.0-rc.1"
 edition = "2021"
 rust-version = "1.95"
-description = "Single-host, read-only disk diagnostics TUI. Eight tabs across devices, volumes, filesystems, IO, SMART, hot files, and insights. Sibling to netwatch and syswatch."
+description = "Single-host, read-only disk diagnostics TUI. What needs attention first, then drives and their health, volumes, IO, and which program is writing to which file. Sibling to netwatch and syswatch."
 license = "MIT"
 repository = "https://github.com/matthart1983/diskwatch"
 readme = "README.md"

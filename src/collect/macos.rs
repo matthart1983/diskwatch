@@ -18,9 +18,7 @@ pub struct MacDevice {
     pub firmware: Option<String>,
     pub serial: Option<String>,
     pub size_bytes: u64,
-    pub removable: bool,
     pub smart_ok: Option<bool>, // None = controller doesn't report SMART
-    pub protocol: String,       // "PCIe / NVMe", "USB", "SATA"
     /// Reserved — surfaced once the Devices DETAIL panel grows a trim row.
     #[allow(dead_code)]
     pub trim: Option<bool>,
@@ -49,13 +47,13 @@ pub enum ControllerKind {
 
 pub fn collect() -> Vec<MacDevice> {
     let mut out = Vec::new();
-    out.extend(query(ControllerKind::Nvme, "SPNVMeDataType", "PCIe / NVMe"));
-    out.extend(query(ControllerKind::Sata, "SPSerialATADataType", "SATA"));
-    out.extend(query(ControllerKind::Usb, "SPUSBDataType", "USB"));
+    out.extend(query(ControllerKind::Nvme, "SPNVMeDataType"));
+    out.extend(query(ControllerKind::Sata, "SPSerialATADataType"));
+    out.extend(query(ControllerKind::Usb, "SPUSBDataType"));
     out
 }
 
-fn query(kind: ControllerKind, data_type: &str, protocol: &str) -> Vec<MacDevice> {
+fn query(kind: ControllerKind, data_type: &str) -> Vec<MacDevice> {
     let Ok(out) = Command::new("system_profiler")
         .args([data_type, "-json"])
         .output()
@@ -75,15 +73,15 @@ fn query(kind: ControllerKind, data_type: &str, protocol: &str) -> Vec<MacDevice
     for entry in arr {
         // For NVMe / SATA, items live under "_items"; for USB the tree is
         // recursive (_items contains hubs containing devices). Walk both.
-        walk(entry, kind, protocol, &mut devices);
+        walk(entry, kind, &mut devices);
     }
     devices
 }
 
-fn walk(node: &serde_json::Value, kind: ControllerKind, protocol: &str, out: &mut Vec<MacDevice>) {
+fn walk(node: &serde_json::Value, kind: ControllerKind, out: &mut Vec<MacDevice>) {
     if let Some(items) = node.get("_items").and_then(|v| v.as_array()) {
         for it in items {
-            walk(it, kind, protocol, out);
+            walk(it, kind, out);
         }
     }
     // A storage device has either a bsd_name (NVMe/SATA top-level) or
@@ -91,19 +89,19 @@ fn walk(node: &serde_json::Value, kind: ControllerKind, protocol: &str, out: &mu
     // "Media"). Treat both as devices when they carry a bsd_name.
     if let Some(media) = node.get("Media").and_then(|v| v.as_array()) {
         for m in media {
-            if let Some(d) = parse_device(m, kind, protocol) {
+            if let Some(d) = parse_device(m, kind) {
                 out.push(d);
             }
         }
     }
     if node.get("bsd_name").is_some() {
-        if let Some(d) = parse_device(node, kind, protocol) {
+        if let Some(d) = parse_device(node, kind) {
             out.push(d);
         }
     }
 }
 
-fn parse_device(v: &serde_json::Value, kind: ControllerKind, protocol: &str) -> Option<MacDevice> {
+fn parse_device(v: &serde_json::Value, kind: ControllerKind) -> Option<MacDevice> {
     let bsd_name = v.get("bsd_name")?.as_str()?.to_string();
     let model = v
         .get("device_model")
@@ -123,10 +121,6 @@ fn parse_device(v: &serde_json::Value, kind: ControllerKind, protocol: &str) -> 
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
     let size_bytes = v.get("size_in_bytes").and_then(|x| x.as_u64()).unwrap_or(0);
-    let removable = matches!(
-        v.get("removable_media").and_then(|x| x.as_str()),
-        Some("yes") | Some("Yes") | Some("YES")
-    );
     let smart_ok = v.get("smart_status").and_then(|x| x.as_str()).map(|s| {
         matches!(
             s,
@@ -171,9 +165,7 @@ fn parse_device(v: &serde_json::Value, kind: ControllerKind, protocol: &str) -> 
         firmware,
         serial,
         size_bytes,
-        removable,
         smart_ok,
-        protocol: protocol.to_string(),
         trim,
         volumes,
     })

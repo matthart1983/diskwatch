@@ -8,6 +8,7 @@ use crate::collect::zfs::ZfsPool;
 
 #[derive(Debug, Clone, Default)]
 pub struct VolumeTick {
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub containers: Vec<ApfsContainer>,
     pub mdraid: Vec<MdRaidArray>,
     pub zfs: Vec<ZfsPool>,
@@ -40,6 +41,7 @@ pub struct MdRaidArray {
 #[derive(Debug, Clone, Default)]
 pub struct MdRaidMember {
     pub device: String,
+    #[allow(dead_code)]
     pub index: u32,
     pub flag: Option<String>, // "(F)" failed, "(S)" spare, "(W)" write-mostly
 }
@@ -49,9 +51,12 @@ pub struct MdRaidProgress {
     pub op: String,
     pub percent: f32,
     pub eta: String,
+    #[allow(dead_code)]
     pub speed: String,
 }
 
+// The tests read what the screens don't need yet.
+#[allow(dead_code)]
 #[derive(Debug, Clone, Default)]
 pub struct ApfsContainer {
     pub bsd: String,
@@ -61,6 +66,7 @@ pub struct ApfsContainer {
     pub volumes: Vec<ApfsVolume>,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone, Default)]
 pub struct ApfsVolume {
     pub bsd: String,

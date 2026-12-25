@@ -23,9 +23,9 @@
   <em>Live disk activity in <code>diskwatch --dense</code>.</em>
 </p>
 
-Inspect disk activity, capacity, health and busy files. DiskWatch brings devices,
-volumes, filesystems and IO into one terminal, with anomaly cards to help investigate
-problems. It is read-only and needs no configuration to get started.
+DiskWatch says what's wrong first: a drive with bad sectors, an array missing a drive, a
+volume that will be full tonight. Then it shows the drives, volumes, IO and programs behind
+it. It is read-only and needs no configuration to get started.
 
 ## Install
 
@@ -42,14 +42,13 @@ are available for macOS and Linux (x86_64 and aarch64), including static Linux
 builds, plus Linux armv5te and Windows x86_64.
 [Build from source](docs/REFERENCE.md#install).
 
-Install `smartmontools` for full SMART attribute tables. Without it, SMART reporting
-is limited to the basic health flag where available. On Linux smartctl needs root to
-read a drive, so run diskwatch as root for SMART data; otherwise the SMART columns say
-"needs root". A spun-down hard disk is left asleep (`smartctl -n standby`): the SMART tab
-says "standby" and keeps its last reading.
+On most Linux desktops drive health needs neither root nor `smartmontools`: the figures come
+from UDisks and the temperature of an SSD from the kernel. Elsewhere install
+`smartmontools`, which on Linux needs root to read a drive. A spun-down hard disk is left
+asleep and keeps its last reading.
 
 Two things change under sudo. Its `secure_path` won't find a cargo or Homebrew install,
-and on most Linux distributions `$HOME` becomes root's, so Hot Files watches `/root`.
+and on most Linux distributions `$HOME` becomes root's, so the Files tab watches `/root`.
 Resolve both in your own shell first:
 
 ```bash
@@ -59,28 +58,27 @@ sudo "$(command -v diskwatch)" --watch "$HOME"
 ## Run
 
 ```bash
-diskwatch                       # eight tabs
-diskwatch --lite                # one 80×24 screen
+diskwatch                       # six tabs
+diskwatch --lite                # one calm screen
 diskwatch --dense               # six panels on one screen
 diskwatch --watch ~/src         # watch a specific tree instead of the defaults
 diskwatch --diag                # print collected state and exit
 ```
 
-`1`–`8` switch tabs, `V` cycles views, `,` opens settings, `?` shows help, `q` quits.
+The number beside a tab opens it, `Enter` goes from a finding to its drive or volume, `V`
+cycles views, `,` opens settings, `?` shows help, `q` quits.
 [Every keybinding](docs/REFERENCE.md#keys) · [All options](docs/REFERENCE.md#options)
 
 ## The tabs
 
 | Key | Tab | Shows |
 |---|---|---|
-| 1 | Overview | Device summary, aggregate IO and capacity |
-| 2 | Devices | Model, firmware, serial, usage and device details |
-| 3 | Volumes | APFS containers, Linux mdraid state and resync progress, ZFS pools and vdevs, LVM volume groups |
-| 4 | FS | Mounts, capacity and usage thresholds |
-| 5 | IO | Per-device throughput, history and sampled latency |
-| 6 | SMART | Drive health and available NVMe/ATA attributes |
-| 7 | Hot Files | Paths ranked by event rate, with inferred process attribution |
-| 8 | Insights | Capacity, health, wear, temperature and activity anomalies |
+| 1 | Overview | What needs attention, then every drive, volume and writing program |
+| 2 | Drives | Health in plain words, how long the drive makes requests wait, SMART attributes |
+| 3 | Volumes | Each filesystem, what it sits on down to the drives, and when it will be full |
+| 4 | IO | Traffic per drive beside how long its requests waited |
+| 5 | Files | Which program is writing, how much, and to which files |
+| 6 | Insights | Every finding with its evidence, and what was checked and is fine |
 
 [Full-view demo](demo.gif). Available measurements vary by platform and permissions.
 
@@ -88,26 +86,25 @@ diskwatch --diag                # print collected state and exit
 
 | View | Size | For |
 |---|---|---|
-| Full | Tabbed | Exploring individual devices and subsystems |
-| Lite (`--lite`) | 80×24 | Throughput, capacity and busy files in an SSH session or tmux split |
-| Dense (`--dense`) | Full layout at 104×32 or larger | IO, devices, latency, volumes, SMART and files together |
+| Full | Tabbed | Finding out why |
+| Lite (`--lite`) | 80×24 and up | Traffic, space, drive health and writing programs in an SSH session or tmux split |
+| Dense (`--dense`) | Six boxes at 110×30 or larger | Everything at once |
 
-Dense uses a compact layout in smaller terminals. `/` filters files in Lite and
-Dense; `s` cycles file sorting in Dense.
+Dense drops boxes in smaller terminals; `1`–`6` fill the screen with one. `/` filters files
+in every view and `s` changes their order.
 [View details](docs/REFERENCE.md#dense).
 
 ## Measurement limits
 
-Hot Files infers the busiest process holding a path open; it does not identify the
-writer of each event. Sampling can miss short-lived writers, and unprivileged
-attribution is limited to your user.
+Bytes are measured per program. No system reports them per file without root, so files show
+how often they change, under the busiest program holding them open. Sampling can miss
+short-lived writers, and without root only your own programs can be seen.
 
 On macOS and Windows a network or FUSE mount that stops answering can stall diskwatch,
 at startup or later. On Linux each mount gets a second to answer, and one that doesn't is
 left out and named in Insights.
 
-Latency percentiles and histograms use sampled interval averages, not individual
-IO timings. macOS does not expose the device busy-time counter used for Linux
+Waits are sampled averages, five a second, not individual IO timings. macOS does not expose the device busy-time counter used for Linux
 utilisation. Unsupported measurements display `--`.
 [Capability matrix](docs/REFERENCE.md#whats-real-whats-deferred).
 
@@ -118,7 +115,7 @@ utilisation. Unsupported measurements display `--`.
 | [Reference](docs/REFERENCE.md) | Views, controls, installation and CLI options |
 | [Configuration](docs/REFERENCE.md#config) | Themes, columns, refresh settings and config precedence |
 | [Watch paths](docs/REFERENCE.md#watch-paths) | Watch roots, defaults and Linux inotify limits |
-| [Process attribution](docs/REFERENCE.md#who-is-writing-that-file) | How Hot Files associates paths with processes |
+| [Process attribution](docs/REFERENCE.md#who-is-writing-that-file) | How the Files tab matches files with programs |
 | [Capabilities](docs/REFERENCE.md#whats-real-whats-deferred) | Platform support and measurement limits |
 
 ## Related

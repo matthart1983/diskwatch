@@ -54,6 +54,7 @@ pub struct LvmLv {
     pub data_percent: Option<f32>,
     /// Thin and cache pool metadata usage.
     pub metadata_percent: Option<f32>,
+    #[allow(dead_code)]
     pub pool: Option<String>,
     pub origin: Option<String>,
     /// Kernel device it's active as (`dm-3`), filled in at collection.
@@ -77,6 +78,15 @@ impl LvmVg {
 }
 
 impl LvmLv {
+    /// Data or metadata, whichever is fuller: running out of either stops
+    /// writes.
+    pub fn fullest_percent(&self) -> Option<f32> {
+        match (self.data_percent, self.metadata_percent) {
+            (Some(d), Some(m)) => Some(d.max(m)),
+            (d, m) => d.or(m),
+        }
+    }
+
     fn attr_at(&self, i: usize) -> Option<char> {
         self.attr.chars().nth(i)
     }
@@ -109,14 +119,6 @@ impl LvmLv {
             "thin" if self.origin.is_some() => "thin snap".into(),
             "" => "lv".into(),
             other => other.replace('-', " "),
-        }
-    }
-
-    /// The fuller of data and metadata, for a pool; data otherwise.
-    pub fn fullest_percent(&self) -> Option<f32> {
-        match (self.data_percent, self.metadata_percent) {
-            (Some(d), Some(m)) => Some(d.max(m)),
-            (d, m) => d.or(m),
         }
     }
 }

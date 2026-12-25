@@ -16,9 +16,6 @@ use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Default)]
 pub struct SmartTick {
-    /// Reserved for cross-device diff views — not read in the per-device
-    /// SMART panel that looks up its tick by key.
-    #[allow(dead_code)]
     pub device: String,
     /// The drive's own overall verdict (`smartctl -H`): `Some(false)` is a
     /// drive saying it is failing. `None` when smartctl couldn't ask, or
@@ -31,6 +28,10 @@ pub struct SmartTick {
     pub available_spare: Option<u8>,
     pub data_units_read: Option<u64>,
     pub data_units_written: Option<u64>,
+    /// Reads or writes the NVMe drive couldn't get right.
+    pub media_errors: Option<u64>,
+    /// Result of the last self-test, in a word. UDisks only.
+    pub self_test: Option<String>,
     /// Free-form attributes for ATA drives — name → (raw, value).
     pub ata_attrs: Vec<AtaAttr>,
     /// smartctl was refused the device for lack of privilege, so every
@@ -65,6 +66,85 @@ pub struct AtaAttr {
     pub raw: String,
 }
 
+impl AtaAttr {
+    /// The raw value as a count. smartctl prints extras after it for some
+    /// attributes ("33 (Min/Max 20/41)").
+    pub fn count(&self) -> u64 {
+        let digits: String = self.raw.chars().take_while(char::is_ascii_digit).collect();
+        digits.parse().unwrap_or(0)
+    }
+
+    /// Sectors the drive can't read right now. Some SSDs reuse 197 for a
+    /// count of corrected ECC errors, which comes and goes on a good drive.
+    pub fn is_unreadable(&self) -> bool {
+        matches!(self.id, 197 | 198) && !self.name.contains("ECC")
+    }
+
+    /// Past damage: sectors swapped for spares (5), reads that failed (187).
+    pub fn is_past_damage(&self) -> bool {
+        matches!(self.id, 5 | 187)
+    }
+}
+
+impl SmartTick {
+    /// True when the drive told us something. A refused or failed query
+    /// leaves a tick with nothing in it.
+    pub fn has_reading(&self) -> bool {
+        self.passed.is_some()
+            || self.temperature_c.is_some()
+            || self.power_on_hours.is_some()
+            || !self.ata_attrs.is_empty()
+    }
+
+    /// Highest raw count among the attributes `which` picks. 197 and 198
+    /// count the same sectors, so they aren't added up.
+    fn worst(&self, which: impl Fn(&AtaAttr) -> bool) -> u64 {
+        let counts = self.ata_attrs.iter().filter(|a| which(a));
+        counts.map(AtaAttr::count).max().unwrap_or(0)
+    }
+
+    /// What the sector counters say, in words, worst first. Empty when they
+    /// are all zero.
+    pub fn sector_trouble(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut say = |n: u64, what: &str| {
+            if n > 0 {
+                out.push(format!("{n} {what}"));
+            }
+        };
+        say(self.worst(AtaAttr::is_unreadable), "can't be read");
+        say(self.worst(|a| a.id == 187), "failed reads");
+        say(self.worst(|a| a.id == 5), "replaced");
+        out
+    }
+}
+
+/// A drive's health from its own verdict and its sector counters. The
+/// verdict alone isn't enough: a drive goes on passing its self-check with
+/// sectors it can no longer read, because the maker's threshold is far off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DriveHealth {
+    /// The drive says it is failing.
+    Failing,
+    /// Some sectors can't be read, whatever the verdict.
+    BadSectors,
+    /// Damage it has recovered from. Fine if the counts stay put.
+    Watch,
+    Good,
+    Unknown,
+}
+
+impl DriveHealth {
+    pub fn is_bad(self) -> bool {
+        matches!(self, DriveHealth::Failing | DriveHealth::BadSectors)
+    }
+
+    /// Working normally, as far as was read.
+    pub fn is_good(self) -> bool {
+        matches!(self, DriveHealth::Good | DriveHealth::Watch)
+    }
+}
+
 pub struct SmartCollector {
     /// `None` until first probe; `Some(false)` if probe failed.
     have_smartctl: Option<bool>,
@@ -77,7 +157,13 @@ pub struct SmartCollector {
     /// tab can render a "next refresh in Ns" countdown without re-querying
     /// the collector's internals.
     pub last_refresh_at: Option<Instant>,
+    /// Drives whose figures came from UDisks.
+    from_udisks: Vec<String>,
+    last_sensors: Option<Instant>,
 }
+
+/// How often [`SmartCollector::read_sensors`] reads them.
+const SENSOR_INTERVAL: Duration = Duration::from_secs(5);
 
 impl SmartCollector {
     pub fn new() -> Self {
@@ -87,6 +173,8 @@ impl SmartCollector {
             last_refresh: Instant::now() - Duration::from_secs(3600),
             interval: Duration::from_secs(300),
             last_refresh_at: None,
+            from_udisks: Vec::new(),
+            last_sensors: None,
         }
     }
 
@@ -95,33 +183,35 @@ impl SmartCollector {
     }
 
     /// True when the last poll of `device` was refused for lack of root.
+    /// Whether smartctl, rather than UDisks, reads this drive.
+    pub fn smartctl_reads(&self, device: &str) -> bool {
+        self.smartctl_available() && !self.from_udisks.iter().any(|d| d == device)
+    }
+
     pub fn needs_root(&self, device: &str) -> bool {
         self.by_device.get(device).is_some_and(|t| t.needs_root)
     }
 
-    /// Render tests run where smartctl may not be installed.
-    #[cfg(test)]
-    pub fn assume_smartctl(&mut self) {
-        self.have_smartctl = Some(true);
-    }
-
-    pub fn current_interval(&self) -> Duration {
-        self.interval
+    pub fn health(&self, d: &crate::collect::DeviceTick) -> DriveHealth {
+        if d.smart_ok == Some(false) {
+            return DriveHealth::Failing;
+        }
+        if let Some(t) = self.by_device.get(&d.name) {
+            if t.worst(AtaAttr::is_unreadable) > 0 {
+                return DriveHealth::BadSectors;
+            }
+            if t.worst(AtaAttr::is_past_damage) > 0 {
+                return DriveHealth::Watch;
+            }
+        }
+        match d.smart_ok {
+            Some(_) => DriveHealth::Good,
+            None => DriveHealth::Unknown,
+        }
     }
 
     pub fn set_interval(&mut self, d: Duration) {
         self.interval = d;
-    }
-
-    /// Seconds until the next automatic refresh is due. Returns 0 when
-    /// the interval has already elapsed (i.e. the next tick will refresh).
-    pub fn secs_until_next_refresh(&self) -> u64 {
-        let elapsed = self.last_refresh.elapsed();
-        if elapsed >= self.interval {
-            0
-        } else {
-            (self.interval - elapsed).as_secs()
-        }
     }
 
     /// Bypass the cadence gate and refresh every device immediately.
@@ -129,9 +219,6 @@ impl SmartCollector {
     pub fn force_refresh(&mut self, devices: &[crate::collect::DeviceTick]) {
         if self.have_smartctl.is_none() {
             self.have_smartctl = Some(probe_smartctl());
-        }
-        if !matches!(self.have_smartctl, Some(true)) {
-            return;
         }
         self.poll(devices);
     }
@@ -142,9 +229,6 @@ impl SmartCollector {
     pub fn refresh_if_due(&mut self, devices: &[crate::collect::DeviceTick]) {
         if self.have_smartctl.is_none() {
             self.have_smartctl = Some(probe_smartctl());
-        }
-        if !matches!(self.have_smartctl, Some(true)) {
-            return;
         }
         if self.last_refresh.elapsed() < self.interval {
             return;
@@ -170,8 +254,64 @@ impl SmartCollector {
     fn poll(&mut self, devices: &[crate::collect::DeviceTick]) {
         self.last_refresh = Instant::now();
         self.last_refresh_at = Some(self.last_refresh);
+        let smartctl = self.smartctl_available();
+        let mut unread = Vec::new();
         for d in devices {
-            self.apply(&d.name, query_device(&d.name));
+            let poll = if smartctl {
+                query_device(&d.name)
+            } else {
+                Poll::Failed
+            };
+            match &poll {
+                Poll::Standby => {}
+                Poll::Read(tick) if tick.has_reading() => {}
+                _ => unread.push(d.name.as_str()),
+            }
+            self.apply(&d.name, poll);
+        }
+        if cfg!(target_os = "linux") && !unread.is_empty() {
+            self.ask_udisks(&unread, crate::collect::udisks::read());
+        }
+        self.last_sensors = None;
+        self.read_sensors(devices);
+    }
+
+    /// Drives smartctl couldn't read, usually for want of root, may still
+    /// have been read by UDisks. See [`udisks`](crate::collect::udisks).
+    fn ask_udisks(&mut self, unread: &[&str], mut known: HashMap<String, SmartTick>) {
+        self.from_udisks.clear();
+        for name in unread {
+            if let Some(tick) = known.remove(*name) {
+                self.from_udisks.push(name.to_string());
+                self.by_device.insert(name.to_string(), tick);
+            }
+        }
+    }
+
+    /// Temperatures from the kernel's sensors, which change faster than
+    /// anything else here and need neither root nor a SMART query. Rate
+    /// limited, so it can be called every tick.
+    ///
+    /// Solid-state drives only: asking a hard disk this often would keep it
+    /// from ever spinning down.
+    pub fn read_sensors(&mut self, devices: &[crate::collect::DeviceTick]) {
+        use crate::collect::DeviceKind;
+        let due = self
+            .last_sensors
+            .is_none_or(|t| t.elapsed() >= SENSOR_INTERVAL);
+        if cfg!(not(target_os = "linux")) || !due {
+            return;
+        }
+        self.last_sensors = Some(Instant::now());
+        for d in devices {
+            if !matches!(d.kind, DeviceKind::Nvme | DeviceKind::Ssd) {
+                continue;
+            }
+            let sys = std::path::Path::new("/sys");
+            if let Some(t) = crate::collect::udisks::sensor_temp(sys, &d.name) {
+                let tick = self.by_device.entry(d.name.clone()).or_default();
+                tick.temperature_c = Some(t);
+            }
         }
     }
 
@@ -301,6 +441,7 @@ fn parse_smartctl(name: &str, v: &serde_json::Value) -> SmartTick {
             .map(|n| n as u8);
         tick.data_units_read = log.get("data_units_read").and_then(|x| x.as_u64());
         tick.data_units_written = log.get("data_units_written").and_then(|x| x.as_u64());
+        tick.media_errors = log.get("media_errors").and_then(|x| x.as_u64());
     }
 
     // ATA / SATA path.
@@ -370,8 +511,50 @@ fn parse_smartctl(name: &str, v: &serde_json::Value) -> SmartTick {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    pub fn attr(id: u8, name: &str, raw: &str) -> AtaAttr {
+        AtaAttr {
+            id,
+            name: name.into(),
+            value: 99,
+            worst: 99,
+            thresh: Some(10),
+            raw: raw.into(),
+        }
+    }
+
+    #[test]
+    fn sector_counters_overrule_a_passing_verdict() {
+        let mut c = SmartCollector::new();
+        let d = device("sdb", Some(true));
+        let mut health = |attrs: Vec<AtaAttr>| {
+            let t = SmartTick {
+                ata_attrs: attrs,
+                ..Default::default()
+            };
+            c.by_device.insert("sdb".into(), t);
+            c.health(&d)
+        };
+        let pending = |raw| attr(197, "Current_Pending_Sector", raw);
+        assert_eq!(health(vec![pending("0")]), DriveHealth::Good);
+        assert_eq!(health(vec![pending("24")]), DriveHealth::BadSectors);
+        let moved = attr(5, "Reallocated_Sector_Ct", "128");
+        assert_eq!(health(vec![moved.clone()]), DriveHealth::Watch);
+        assert_eq!(
+            health(vec![moved, pending("24 (Average 3)")]),
+            DriveHealth::BadSectors
+        );
+        // Crucial SSDs: a corrected-error count under the same id.
+        let ecc = attr(197, "Current_Pending_ECC_Cnt", "1");
+        assert_eq!(health(vec![ecc]), DriveHealth::Good);
+        // Temperature's raw value isn't a count of anything bad.
+        let temp = attr(194, "Temperature_Celsius", "43 (Min/Max 20/54)");
+        assert_eq!(health(vec![temp]), DriveHealth::Good);
+        assert_eq!(c.health(&device("sdc", None)), DriveHealth::Unknown);
+        assert_eq!(c.health(&device("sdb", Some(false))), DriveHealth::Failing);
+    }
 
     #[test]
     fn standby_is_its_own_exit_status_and_keeps_the_last_reading() {
@@ -511,14 +694,11 @@ mod tests {
             name: name.into(),
             kind: crate::collect::devices::DeviceKind::Nvme,
             model: String::new(),
-            bus: String::new(),
             size_bytes: 0,
             used_bytes: 0,
-            is_removable: false,
             firmware: None,
             serial: None,
             smart_ok,
-            idle: false,
         }
     }
 

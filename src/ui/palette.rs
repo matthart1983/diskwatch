@@ -39,11 +39,34 @@ pub fn yellow() -> Color {
 pub fn cyan() -> Color {
     theme::active().cyan
 }
+pub fn blue() -> Color {
+    theme::active().blue
+}
 pub fn magenta() -> Color {
     theme::active().magenta
 }
 pub fn white() -> Color {
     theme::active().white
+}
+
+// ── What the colours mean ──────────────────────────────────
+// Cyan is for keys and nothing else.
+pub fn read() -> Color {
+    blue()
+}
+pub fn write() -> Color {
+    magenta()
+}
+/// Emphasis. Under the terminal theme that is the terminal's own text
+/// colour, since its "white" vanishes on a light background; the text is
+/// bold as well.
+pub fn strong() -> Color {
+    let t = theme::active();
+    if t.name == "terminal" {
+        t.fg
+    } else {
+        t.br_white
+    }
 }
 
 // ── Bright variants ────────────────────────────────────────

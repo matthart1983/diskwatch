@@ -41,31 +41,16 @@ pub enum DeviceKind {
     Unknown,
 }
 
-impl DeviceKind {
-    pub fn label(&self) -> &'static str {
-        match self {
-            DeviceKind::Nvme => "NVMe",
-            DeviceKind::Ssd => "SSD",
-            DeviceKind::Hdd => "HDD",
-            DeviceKind::UsbMassStorage => "USB",
-            DeviceKind::Unknown => "?",
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct DeviceTick {
     pub name: String,
     pub kind: DeviceKind,
     pub model: String,
-    pub bus: String,
     pub size_bytes: u64,
     pub used_bytes: u64,
-    pub is_removable: bool,
     pub firmware: Option<String>,
     pub serial: Option<String>,
     pub smart_ok: Option<bool>,
-    pub idle: bool,
 }
 
 pub fn collect() -> Vec<DeviceTick> {
@@ -104,14 +89,11 @@ pub fn collect() -> Vec<DeviceTick> {
                     name: m.bsd_name,
                     kind,
                     model: m.model,
-                    bus: m.protocol,
                     size_bytes: m.size_bytes,
                     used_bytes: used,
-                    is_removable: m.removable,
                     firmware: m.firmware,
                     serial: m.serial,
                     smart_ok: m.smart_ok,
-                    idle: m.size_bytes == 0,
                 }
             })
             .collect();
@@ -132,27 +114,18 @@ pub fn collect() -> Vec<DeviceTick> {
                     linux::LinuxKind::UsbMassStorage => DeviceKind::UsbMassStorage,
                     linux::LinuxKind::Unknown => DeviceKind::Unknown,
                 };
-                let bus = match kind {
-                    DeviceKind::Nvme => "PCIe / NVMe".to_string(),
-                    DeviceKind::UsbMassStorage => "USB".to_string(),
-                    DeviceKind::Hdd | DeviceKind::Ssd => "SATA / internal".to_string(),
-                    DeviceKind::Unknown => "—".to_string(),
-                };
                 let used = used_by_device.get(&l.name).copied().unwrap_or(0);
                 DeviceTick {
                     name: l.name,
                     kind,
                     model: l.model,
-                    bus,
                     size_bytes: l.size_bytes,
                     used_bytes: used,
-                    is_removable: l.removable,
                     firmware: l.firmware,
                     serial: l.serial,
                     // SMART status comes from smartctl in the separate
                     // SmartCollector; the linux collector doesn't set it.
                     smart_ok: None,
-                    idle: l.size_bytes == 0,
                 }
             })
             .collect();
@@ -169,14 +142,11 @@ pub fn collect() -> Vec<DeviceTick> {
                 name: w.name,
                 kind: w.kind,
                 model: w.model,
-                bus: w.bus,
                 size_bytes: w.size_bytes,
                 used_bytes: w.used_bytes,
-                is_removable: w.removable,
                 firmware: w.firmware,
                 serial: w.serial,
                 smart_ok: w.smart_ok,
-                idle: w.size_bytes == 0,
             })
             .collect();
         out.sort_by_key(|d| std::cmp::Reverse(d.size_bytes));
@@ -193,14 +163,11 @@ pub fn collect() -> Vec<DeviceTick> {
                     name: name.clone(),
                     kind,
                     model: "—".to_string(),
-                    bus: bus_hint(&kind),
                     size_bytes: 0,
                     used_bytes: used,
-                    is_removable: false,
                     firmware: None,
                     serial: None,
                     smart_ok: None,
-                    idle: false,
                 }
             })
             .collect();
@@ -210,7 +177,6 @@ pub fn collect() -> Vec<DeviceTick> {
             if let Some(e) = out.iter_mut().find(|e| e.name == n) {
                 e.size_bytes = e.size_bytes.max(d.total_space());
                 if d.is_removable() {
-                    e.is_removable = true;
                     e.kind = DeviceKind::UsbMassStorage;
                 }
             }
@@ -306,7 +272,7 @@ fn linux_used_by_device() -> HashMap<String, u64> {
 fn attribute_usage(
     by_source: &HashMap<String, u64>,
     pools: &[ZfsPool],
-    slaves: &dyn Fn(&str) -> Option<Vec<String>>,
+    slaves: &dyn Fn(&str) -> Option<Vec<Share>>,
     bcachefs_members: &dyn Fn(&str) -> Option<Vec<String>>,
 ) -> HashMap<String, u64> {
     let mut out = attribute_sources(by_source, slaves, bcachefs_members);
@@ -315,6 +281,29 @@ fn attribute_usage(
         *entry = entry.saturating_add(used);
     }
     out
+}
+
+/// A disk, and the fraction of a stacked device's data it holds. The
+/// fractions add up to more than 1 where the data is kept twice.
+type Share = (String, f64);
+
+/// The fraction of an md array's data on each of its members: all of it on
+/// a mirror, more than an even split where some of the space is parity.
+/// `layout` is md's own number; for raid10 its low two bytes are the near
+/// and far copies.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn md_member_share(level: &str, raid_disks: u32, layout: u32) -> f64 {
+    let n = raid_disks.max(1) as f64;
+    match level {
+        "raid1" => 1.0,
+        "raid10" => {
+            let copies = ((layout & 0xff) * ((layout >> 8) & 0xff)).max(1) as f64;
+            (copies / n).min(1.0)
+        }
+        "raid4" | "raid5" if raid_disks > 1 => 1.0 / (n - 1.0),
+        "raid6" if raid_disks > 2 => 1.0 / (n - 2.0),
+        _ => 1.0 / n,
+    }
 }
 
 /// Attribute per-mount-source used bytes to whole-disk device names.
@@ -329,10 +318,13 @@ fn attribute_usage(
 ///   [`attribute_zfs_pools`] instead.
 ///
 /// statfs totals are filesystem-wide, so a filesystem spanning N disks is
-/// split evenly — per-member truth isn't knowable from statfs alone.
+/// split evenly — per-member truth isn't knowable from statfs alone. An md
+/// array says how it spreads its data, so its members get what they really
+/// hold: all of it each on a mirror, see [`md_member_share`].
 ///
-/// `slaves` resolves a stacked block device path to its member disk names
-/// (`/dev/md0` → `["sda", "sdb"]`), returning `None` for plain devices.
+/// `slaves` resolves a stacked block device path to its member disks and how
+/// much of the data each holds (`/dev/md0` → `[("sda", 1.0), ("sdb", 1.0)]`
+/// for a mirror), returning `None` for plain devices.
 ///
 /// `bcachefs_members` maps any bcachefs member (short name) to the full,
 /// sorted member set of the filesystem it belongs to (from `/sys/fs/bcachefs`),
@@ -357,7 +349,7 @@ fn attribute_usage(
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn attribute_sources(
     by_source: &HashMap<String, u64>,
-    slaves: &dyn Fn(&str) -> Option<Vec<String>>,
+    slaves: &dyn Fn(&str) -> Option<Vec<Share>>,
     bcachefs_members: &dyn Fn(&str) -> Option<Vec<String>>,
 ) -> HashMap<String, u64> {
     use std::collections::BTreeSet;
@@ -370,6 +362,13 @@ fn attribute_sources(
         }
     }
 
+    fn weigh(out: &mut HashMap<String, u64>, shares: &[Share], used: u64) {
+        for (disk, share) in shares {
+            let entry = out.entry(disk.clone()).or_insert(0);
+            *entry = entry.saturating_add((used as f64 * share).round() as u64);
+        }
+    }
+
     let mut out: HashMap<String, u64> = HashMap::new();
     // One entry per bcachefs filesystem, keyed by its sysfs member set —
     // the only grouping where different source strings are provably the
@@ -378,13 +377,19 @@ fn attribute_sources(
 
     for (source, used) in by_source {
         let mut set: BTreeSet<String> = BTreeSet::new();
+        let mut shares: Vec<Share> = Vec::new();
         let mut via_bcachefs = false;
-        for piece in source.split(':').filter(|p| p.starts_with("/dev/")) {
+        let pieces: Vec<&str> = source
+            .split(':')
+            .filter(|p| p.starts_with("/dev/"))
+            .collect();
+        for piece in &pieces {
             let base = match slaves(piece) {
                 Some(m) if !m.is_empty() => m,
-                _ => vec![short_name(piece)],
+                _ => vec![(short_name(piece), 1.0)],
             };
-            for m in base {
+            for (m, share) in base {
+                shares.push((m.clone(), share / pieces.len() as f64));
                 // A bcachefs member stands in for its whole filesystem.
                 match bcachefs_members(&m) {
                     Some(full) if !full.is_empty() => {
@@ -410,7 +415,7 @@ fn attribute_sources(
         } else {
             // Independent filesystem — sums, even if it shares members
             // with another (partitions on a disk, LVs on a VG).
-            spread(&mut out, &members, *used);
+            weigh(&mut out, &shares, *used);
         }
     }
 
@@ -442,7 +447,7 @@ fn attribute_sources(
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn attribute_zfs_pools(
     pools: &[ZfsPool],
-    slaves: &dyn Fn(&str) -> Option<Vec<String>>,
+    slaves: &dyn Fn(&str) -> Option<Vec<Share>>,
 ) -> HashMap<String, u64> {
     let mut out: HashMap<String, u64> = HashMap::new();
     for vdev in pools.iter().flat_map(|p| &p.vdevs) {
@@ -454,12 +459,11 @@ fn attribute_zfs_pools(
             let path = format!("/dev/{dev}");
             let disks = match slaves(&path) {
                 Some(m) if !m.is_empty() => m,
-                _ => vec![short_name(&path)],
+                _ => vec![(short_name(&path), 1.0)],
             };
-            let share = bytes / disks.len() as u64;
-            for disk in disks {
+            for (disk, share) in disks {
                 let entry = out.entry(disk).or_insert(0);
-                *entry = entry.saturating_add(share);
+                *entry = entry.saturating_add((bytes as f64 * share).round() as u64);
             }
         }
     }
@@ -467,20 +471,26 @@ fn attribute_zfs_pools(
 }
 
 /// Resolve a stacked block device (`/dev/md0`, `/dev/mapper/vg-lv`) to its
-/// member disk names via `/sys/block/<dev>/slaves`, following nesting
-/// (dm-on-md) a few levels deep. Returns `None` for plain devices.
+/// member disks via `/sys/block/<dev>/slaves`, following nesting (dm-on-md)
+/// a few levels deep, with the share of the data each holds. Returns `None`
+/// for plain devices.
 #[cfg(target_os = "linux")]
-fn sysfs_slaves(dev_path: &str) -> Option<Vec<String>> {
+fn sysfs_slaves(dev_path: &str) -> Option<Vec<Share>> {
     // /dev/mapper/* entries are symlinks to ../dm-N — resolve to the
     // kernel name that /sys/block uses.
     let kernel_name = match std::fs::read_link(dev_path) {
         Ok(target) => target.file_name()?.to_string_lossy().into_owned(),
         Err(_) => dev_path.trim_start_matches("/dev/").to_string(),
     };
+    resolve_members(std::path::Path::new("/sys/block"), &kernel_name)
+}
 
-    fn expand(name: &str, depth: u8, out: &mut Vec<String>) {
-        let slaves_dir = format!("/sys/block/{}/slaves", name);
-        let entries: Vec<String> = std::fs::read_dir(&slaves_dir)
+/// [`sysfs_slaves`] over any copy of `/sys/block`, so tests can lay one out.
+#[cfg(target_os = "linux")]
+fn resolve_members(sys: &std::path::Path, kernel_name: &str) -> Option<Vec<Share>> {
+    fn expand(sys: &std::path::Path, name: &str, share: f64, depth: u8, out: &mut Vec<Share>) {
+        let dev = sys.join(name);
+        let mut entries: Vec<String> = std::fs::read_dir(dev.join("slaves"))
             .map(|rd| {
                 rd.flatten()
                     .map(|e| e.file_name().to_string_lossy().into_owned())
@@ -488,20 +498,32 @@ fn sysfs_slaves(dev_path: &str) -> Option<Vec<String>> {
             })
             .unwrap_or_default();
         if entries.is_empty() || depth == 0 {
-            out.push(short_name(name));
+            out.push((short_name(name), share));
             return;
         }
+        let read = |f: &str| std::fs::read_to_string(dev.join("md").join(f)).ok();
+        let number = |f: &str| read(f).and_then(|v| v.split_whitespace().next()?.parse().ok());
+        let each = match (read("level"), number("raid_disks")) {
+            (Some(level), Some(disks)) => {
+                // A hot spare is listed as a slave but holds nothing.
+                entries.retain(|e| {
+                    read(&format!("dev-{e}/slot")).is_none_or(|slot| slot.trim() != "none")
+                });
+                md_member_share(level.trim(), disks, number("layout").unwrap_or(0))
+            }
+            _ => 1.0 / entries.len() as f64,
+        };
         for slave in entries {
             // Slaves may be partitions (sda1) — fold to the parent disk.
-            expand(&short_name(&slave), depth - 1, out);
+            expand(sys, &short_name(&slave), share * each, depth - 1, out);
         }
     }
 
-    if !std::path::Path::new(&format!("/sys/block/{}/slaves", kernel_name)).is_dir() {
+    if !sys.join(kernel_name).join("slaves").is_dir() {
         return None;
     }
     let mut out = Vec::new();
-    expand(&kernel_name, 4, &mut out);
+    expand(sys, kernel_name, 1.0, 4, &mut out);
     Some(out)
 }
 
@@ -517,7 +539,7 @@ fn sysfs_slaves(dev_path: &str) -> Option<Vec<String>> {
 /// bcachefs isn't in use or the sysfs interface is absent, in which case
 /// attribution falls back to the mount-source string unchanged.
 #[cfg(target_os = "linux")]
-fn bcachefs_member_map() -> HashMap<String, Vec<String>> {
+pub(crate) fn bcachefs_member_map() -> HashMap<String, Vec<String>> {
     let mut map: HashMap<String, Vec<String>> = HashMap::new();
     let Ok(fs_dirs) = std::fs::read_dir("/sys/fs/bcachefs") else {
         return map;
@@ -631,7 +653,7 @@ fn macos_mount_table() -> HashMap<String, String> {
 /// `/dev/sda1` → `sda`, `nvme0n1p2` → `nvme0n1`, `mmcblk0p2` → `mmcblk0`,
 /// `disk3s1` → `disk3` (macOS). Names with no partition suffix pass
 /// through unchanged (`md0`, `mmcblk0boot0`, `overlay`).
-fn short_name(raw: &str) -> String {
+pub fn short_name(raw: &str) -> String {
     let s = raw.trim_start_matches("/dev/");
     // macOS: diskNsM → diskN
     if let Some(rest) = s.strip_prefix("disk") {
@@ -681,7 +703,7 @@ mod tests {
         assert_eq!(short_name("overlay"), "overlay");
     }
 
-    fn no_slaves(_: &str) -> Option<Vec<String>> {
+    fn no_slaves(_: &str) -> Option<Vec<Share>> {
         None
     }
 
@@ -697,6 +719,55 @@ mod tests {
                 .contains(&m)
                 .then(|| members.iter().map(|s| s.to_string()).collect())
         }
+    }
+
+    /// Members that each hold an equal part, as on a stripe.
+    fn even(disks: &[&str]) -> Vec<Share> {
+        disks
+            .iter()
+            .map(|d| (d.to_string(), 1.0 / disks.len() as f64))
+            .collect()
+    }
+
+    #[test]
+    fn md_members_hold_what_their_level_says() {
+        assert_eq!(md_member_share("raid1", 2, 0), 1.0);
+        assert_eq!(md_member_share("raid1", 3, 0), 1.0);
+        // near=2 far=1, mdadm's default.
+        assert_eq!(md_member_share("raid10", 4, 0x102), 0.5);
+        assert_eq!(md_member_share("raid5", 4, 2), 1.0 / 3.0);
+        assert_eq!(md_member_share("raid6", 6, 2), 0.25);
+        assert_eq!(md_member_share("raid0", 4, 0), 0.25);
+        assert_eq!(md_member_share("linear", 2, 0), 0.5);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_mirror_fills_both_disks_even_under_luks() {
+        // A 92%-full raid1 showed both its disks 46% used, with half their
+        // space free. dm-0 on md0 on two disks, plus a hot spare.
+        let sys = std::env::temp_dir().join(format!("diskwatch-md-{}", std::process::id()));
+        for d in ["dm-0/slaves/md0", "md0/slaves/sda1", "md0/slaves/sdb1"] {
+            std::fs::create_dir_all(sys.join(d)).unwrap();
+        }
+        std::fs::create_dir_all(sys.join("md0/slaves/sdc1")).unwrap();
+        for (dev, slot) in [("sda1", "0"), ("sdb1", "1"), ("sdc1", "none")] {
+            std::fs::create_dir_all(sys.join(format!("md0/md/dev-{dev}"))).unwrap();
+            std::fs::write(sys.join(format!("md0/md/dev-{dev}/slot")), slot).unwrap();
+        }
+        std::fs::write(sys.join("md0/md/level"), "raid1\n").unwrap();
+        std::fs::write(sys.join("md0/md/raid_disks"), "2\n").unwrap();
+        let members = |dev: &str| resolve_members(&sys, dev.trim_start_matches("/dev/"));
+        let mut got = members("dm-0").unwrap();
+        got.sort_by(|a, b| a.0.cmp(&b.0));
+        let out = attribute_sources(&sources(&[("/dev/dm-0", 7_360)]), &members, &no_bcachefs);
+        let plain = members("sda");
+        std::fs::remove_dir_all(&sys).unwrap();
+        assert_eq!(got, [("sda".to_string(), 1.0), ("sdb".to_string(), 1.0)]);
+        assert_eq!(out.get("sda"), Some(&7_360));
+        assert_eq!(out.get("sdb"), Some(&7_360));
+        assert_eq!(out.len(), 2);
+        assert!(plain.is_none());
     }
 
     fn sources(list: &[(&str, u64)]) -> HashMap<String, u64> {
@@ -730,9 +801,8 @@ mod tests {
     fn md_array_splits_across_slaves() {
         // Issue #4 (second report): RAID0 across USB disks. The array's
         // usage splits across its members via the slaves map.
-        let slaves = |dev: &str| -> Option<Vec<String>> {
-            (dev == "/dev/md0")
-                .then(|| vec!["sdd".into(), "sdb".into(), "sde".into(), "sdc".into()])
+        let slaves = |dev: &str| -> Option<Vec<Share>> {
+            (dev == "/dev/md0").then(|| even(&["sdd", "sdb", "sde", "sdc"]))
         };
         let by_source = sources(&[("/dev/md0", 4_000_000), ("/dev/nvme0n1p1", 5_000)]);
         let out = attribute_sources(&by_source, &slaves, &no_bcachefs);
@@ -808,9 +878,9 @@ mod tests {
         // same member set, but they are independent filesystems. v0.1.3
         // grouped by member set and took the max, silently dropping the
         // smaller LV — 1.5 TB of usage reported as 1.0 TB.
-        let slaves = |dev: &str| -> Option<Vec<String>> {
+        let slaves = |dev: &str| -> Option<Vec<Share>> {
             dev.starts_with("/dev/mapper/vg-")
-                .then(|| vec!["sda".into(), "sdb".into()])
+                .then(|| even(&["sda", "sdb"]))
         };
         let by_source = sources(&[
             ("/dev/mapper/vg-lv1", 1_000_000),
@@ -870,8 +940,8 @@ mod tests {
     #[test]
     fn non_zfs_attribution_is_unchanged_without_pools() {
         let by_source = sources(&[("/dev/sda1", 100), ("/dev/sda2", 250), ("/dev/md0", 400)]);
-        let slaves = |dev: &str| -> Option<Vec<String>> {
-            (dev == "/dev/md0").then(|| vec!["sdb".into(), "sdc".into()])
+        let slaves = |dev: &str| -> Option<Vec<Share>> {
+            (dev == "/dev/md0").then(|| even(&["sdb", "sdc"]))
         };
         assert_eq!(
             attribute_usage(&by_source, &[], &slaves, &no_bcachefs),
@@ -905,9 +975,8 @@ mod tests {
         // the disk underneath.
         let mut pools = crate::collect::zfs::fixtures::pools(crate::collect::zfs::fixtures::SINGLE);
         pools[0].vdevs[0].members[0].dev = Some("dm-0".into());
-        let slaves = |dev: &str| -> Option<Vec<String>> {
-            (dev == "/dev/dm-0").then(|| vec!["nvme0n1".into()])
-        };
+        let slaves =
+            |dev: &str| -> Option<Vec<Share>> { (dev == "/dev/dm-0").then(|| even(&["nvme0n1"])) };
         let out = attribute_zfs_pools(&pools, &slaves);
         assert_eq!(out.get("nvme0n1"), Some(&412_334_399_488));
         assert_eq!(out.len(), 1);
@@ -966,16 +1035,5 @@ fn classify_by_name(name: &str) -> DeviceKind {
         DeviceKind::Ssd
     } else {
         DeviceKind::Unknown
-    }
-}
-
-#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-fn bus_hint(k: &DeviceKind) -> String {
-    match k {
-        DeviceKind::Nvme => "PCIe".to_string(),
-        DeviceKind::Ssd => "SATA / Internal".to_string(),
-        DeviceKind::Hdd => "SATA".to_string(),
-        DeviceKind::UsbMassStorage => "USB".to_string(),
-        DeviceKind::Unknown => "—".to_string(),
     }
 }

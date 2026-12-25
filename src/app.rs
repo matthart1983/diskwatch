@@ -2,16 +2,21 @@ use std::io;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use std::collections::HashMap;
+
 use anyhow::Result;
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::backend::CrosstermBackend;
-use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::widgets::Paragraph;
 use ratatui::Terminal;
 use sysinfo::System;
 
 use crate::collect;
+use crate::insights::Target;
+use crate::model::Model;
+use crate::tabs::files::{self, FilesState};
 use crate::tabs::{self, TabId, ALL_TABS};
 use crate::ui::chrome;
 use crate::ui::palette as p;
@@ -49,7 +54,7 @@ pub const REFRESH_INTERVAL_PRESETS_MS: [u64; 5] = [250, 500, 1000, 2000, 4000];
 /// job; by the time an `Options` exists, every value is final.
 pub struct Options {
     pub start_tab: TabId,
-    /// Which view to open in. Opt-in only — the full 8-tab TUI stays the
+    /// Which view to open in. Opt-in only — the full tabbed TUI stays the
     /// default at every terminal size.
     pub view: ViewMode,
     pub smart_interval_secs: u64,
@@ -68,6 +73,8 @@ pub struct Options {
     pub config_warnings: Vec<String>,
     /// `--no-config`: settings last for this session, and `S` writes nothing.
     pub no_config: bool,
+    /// Where the week of space readings is kept. `None` keeps none.
+    pub history_path: Option<PathBuf>,
 }
 
 impl Options {
@@ -90,6 +97,7 @@ impl Options {
             config_source: None,
             config_warnings: Vec::new(),
             no_config: false,
+            history_path: None,
         }
     }
 }
@@ -143,23 +151,15 @@ impl ViewMode {
     }
 }
 
-/// Advance to the next view, from whichever view is asking.
-///
-/// Each view owns its own transient state — Lite's detail pane, the dense
-/// view's filter capture — and leaving a view has to close it, or it
-/// reopens against a different selection when the cycle comes back around.
-fn cycle_view(app: &mut App) {
-    app.view = app.view.next();
-    if app.view != ViewMode::Lite {
-        app.lite.detail_open = false;
-    }
-    if app.view != ViewMode::Dense {
-        app.dense.filter_input = false;
-    }
+/// Show another view. A half-typed filter or an open detail pane belongs to
+/// the view it was opened in.
+fn show_view(app: &mut App, view: ViewMode) {
+    app.view = view;
+    app.filter_input = false;
+    app.files.detail = false;
 }
 
-/// Bitflags for which columns are visible in the Overview tab's
-/// DEVICES summary list. Stored as a single `u8` so toggling one
+/// Bitflags for which optional columns the drive and volume tables show. Stored as a single `u8` so toggling one
 /// column doesn't have to read/write the whole struct.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VisibleColumns(pub u8);
@@ -224,27 +224,41 @@ pub enum LiveState {
 #[derive(Debug, Clone)]
 pub struct HostInfo {
     pub hostname: String,
-    pub os: String,
     pub uptime_secs: u64,
-    pub device_count: usize,
 }
 
 pub struct App {
     pub active_tab: TabId,
     pub view: ViewMode,
-    /// Lite's selection / filter / detail state. Persists across a
-    /// round trip to the full TUI and back.
-    pub lite: crate::ui::lite::LiteState,
-    /// The dense view's selection / filter / sort state. Persists across a
-    /// round trip to another view and back, same as Lite's.
-    pub dense: crate::ui::dense::DenseState,
-    /// Last drawn area, so the key handler can ask the Lite layout how
-    /// many rows are visible without a frame in hand.
+    /// What every screen draws from. Rebuilt from the collectors a few
+    /// times a second, and not at all while paused.
+    pub model: Model,
+    model_built: Option<Instant>,
+    /// Which finding is selected, on Overview and Insights.
+    pub finding: usize,
+    /// The selected drive and volume, by name so a table that reorders
+    /// under the cursor doesn't move it. `None` is the first in the list.
+    pub drive: Option<String>,
+    pub volume: Option<String>,
+    /// The Drives tab gives the raw table the room of the wait graph.
+    pub raw_open: bool,
+    pub io_sort: tabs::io::IoSort,
+    /// The file list's selection and order, shared by the Files tab, Dense
+    /// and Lite.
+    pub files: FilesState,
+    pub filter: String,
+    /// True while typing into `filter`.
+    pub filter_input: bool,
+    /// Dense's box shown full screen, 1 to 6.
+    pub zoomed: Option<u8>,
+    /// Last drawn size.
     pub last_area: Rect,
     pub live: LiveState,
     pub host: HostInfo,
     pub devices: Vec<collect::DeviceTick>,
     pub filesystems: Vec<collect::FsTick>,
+    /// Mounts that don't answer, such as a network share gone away.
+    pub not_responding: Vec<PathBuf>,
     pub volumes: collect::VolumeTick,
     pub io: collect::IoCollector,
     pub smart: collect::SmartCollector,
@@ -255,20 +269,21 @@ pub struct App {
     pub processes: collect::ProcessCollector,
     /// Per-mount capacity trend. Feeds Lite's growth + time-to-full.
     pub growth: collect::GrowthTracker,
-    pub insights: Vec<crate::insights::Insight>,
-    pub selected_device: usize,
-    pub selected_fs: usize,
-    /// Cursor into the Full-view Hot Files table — its own list, separate
-    /// from the device/filesystem pickers.
-    pub hot_selected: usize,
-    /// First row of that list currently on screen.
-    pub hot_offset: usize,
-    /// Which kind of volume the Volumes tab lists; `f` / `F` cycle it.
-    pub volume_filter: crate::tabs::volumes::VolumeKind,
+    /// What each filesystem sits on, by mount point.
+    pub topology: HashMap<String, collect::topology::Node>,
+    /// Every mount point, and whether it is held in memory.
+    pub memory_map: Vec<(PathBuf, bool)>,
+    /// How full each volume was over the last week, and each drive's
+    /// bad-sector counts over time.
+    pub history: collect::History,
     /// Last full enumeration (slow path — system_profiler + diskutil).
     last_metadata_refresh: Instant,
     /// Last usage refresh (fast path — sysinfo only).
     last_usage_refresh: Instant,
+    /// The mounts there were when the topology was last read.
+    mounts_seen: Vec<String>,
+    /// The SMART refresh whose counts are already in the history.
+    counts_from: Option<Instant>,
     /// Configured SMART poll cadence. Mutable at runtime via `+` / `-`
     /// and `Shift+1..4` presets.
     pub smart_interval_secs: u64,
@@ -284,8 +299,7 @@ pub struct App {
     pub show_settings: bool,
     /// Currently highlighted row inside the settings overlay (0-indexed).
     pub settings_cursor: usize,
-    /// Which columns to show in the Overview tab's DEVICES table.
-    /// Each bit toggles a single column. Default: all visible.
+    /// Optional columns, on or off. Default: all on.
     pub visible_columns: VisibleColumns,
     /// Temperature unit (`C` for Celsius, `F` for Fahrenheit). Affects
     /// every place that renders a temperature: Overview TEMP column,
@@ -307,11 +321,6 @@ pub struct App {
     pub settings_status: Option<(String, Instant)>,
 }
 
-#[cfg(test)]
-pub fn draw_for_test(f: &mut ratatui::Frame, app: &mut App) {
-    draw(f, app);
-}
-
 impl App {
     #[cfg(test)]
     pub fn new_for_test(start: TabId, view: ViewMode) -> Self {
@@ -328,6 +337,7 @@ impl App {
         let mut devices = collect::devices::collect();
         let filesystems = collect::filesystems::collect();
         let volumes = collect::volumes::collect();
+        let topology = collect::topology::read(&filesystems, &volumes);
         let io = collect::IoCollector::new();
         let mut smart = collect::SmartCollector::new();
         smart.set_interval(Duration::from_secs(opts.smart_interval_secs));
@@ -341,27 +351,36 @@ impl App {
         Self {
             active_tab: opts.start_tab,
             view: opts.view,
-            lite: crate::ui::lite::LiteState::default(),
-            dense: crate::ui::dense::DenseState::default(),
+            model: Model::default(),
+            model_built: None,
+            finding: 0,
+            drive: None,
+            volume: None,
+            raw_open: false,
+            io_sort: Default::default(),
+            files: FilesState::default(),
+            filter: String::new(),
+            filter_input: false,
+            zoomed: None,
             last_area: Rect::new(0, 0, 0, 0),
             live: LiveState::Live,
-            host: read_host(devices.len()),
-            selected_device: 0,
-            volume_filter: crate::tabs::volumes::VolumeKind::All,
-            selected_fs: 0,
-            hot_selected: 0,
-            hot_offset: 0,
+            host: read_host(),
             devices,
             filesystems,
+            not_responding: collect::mounts::not_responding(),
             volumes,
             io,
             smart,
             hot_files,
             processes: collect::ProcessCollector::new(),
             growth: collect::GrowthTracker::new(),
-            insights: Vec::new(),
+            topology,
+            memory_map: collect::mounts::memory_map(),
+            history: collect::History::open(opts.history_path),
             last_metadata_refresh: Instant::now(),
             last_usage_refresh: Instant::now(),
+            mounts_seen: Vec::new(),
+            counts_from: None,
             smart_interval_secs: opts.smart_interval_secs,
             smart_interval_label: format_smart_label(opts.smart_interval_secs),
             refresh_interval_ms: opts.refresh_interval_ms,
@@ -398,9 +417,18 @@ impl App {
         if usage_elapsed >= Duration::from_millis(self.refresh_interval_ms) {
             collect::devices::refresh_usage(&mut self.devices);
             self.filesystems = collect::filesystems::collect();
+            self.not_responding = collect::mounts::not_responding();
             self.growth.observe(&self.filesystems);
-            if self.selected_fs >= self.filesystems.len() && !self.filesystems.is_empty() {
-                self.selected_fs = self.filesystems.len() - 1;
+            self.history
+                .record_space(&self.filesystems, collect::history::now());
+            let same = self.mounts_seen.len() == self.filesystems.len()
+                && self
+                    .mounts_seen
+                    .iter()
+                    .zip(&self.filesystems)
+                    .all(|(m, f)| *m == f.mount);
+            if !same {
+                self.read_topology();
             }
             // Decay per-file EWMA rates and prune idle / overflowed
             // entries. The watcher thread keeps writing into the same
@@ -414,10 +442,7 @@ impl App {
         if self.last_metadata_refresh.elapsed() >= Duration::from_secs(30) {
             self.devices = collect::devices::collect();
             self.volumes = collect::volumes::collect();
-            self.host.device_count = self.devices.len();
-            if self.selected_device >= self.devices.len() && !self.devices.is_empty() {
-                self.selected_device = self.devices.len() - 1;
-            }
+            self.read_topology();
             self.last_metadata_refresh = Instant::now();
         }
         // SMART cadence is configurable at runtime via `+` / `-` / Shift+1..4.
@@ -431,21 +456,62 @@ impl App {
         } else {
             self.smart.refresh_if_due(&self.devices);
         }
+        self.smart.read_sensors(&self.devices);
         self.smart.fill_verdicts(&mut self.devices);
+        if self.smart.last_refresh_at != self.counts_from {
+            self.counts_from = self.smart.last_refresh_at;
+            for d in &self.devices {
+                if let Some(tick) = self.smart.by_device.get(&d.name) {
+                    self.history.record_drive(d, tick, collect::history::now());
+                }
+            }
+        }
+    }
 
-        // Recompute insights each tick — pure functions over current
-        // state, so this is cheap.
-        self.insights = crate::insights::evaluate(
-            &self.devices,
-            &self.filesystems,
-            &self.io.latest,
-            &self.smart,
-            &self.hot_files,
-            &self.volumes,
-            &crate::collect::mounts::not_responding(),
-        );
+    fn read_topology(&mut self) {
+        self.topology = collect::topology::read(&self.filesystems, &self.volumes);
+        self.memory_map = collect::mounts::memory_map();
+        self.mounts_seen = self.filesystems.iter().map(|f| f.mount.clone()).collect();
+    }
+
+    /// Bring the model up to date, if it's due. Paused, it stays as it was:
+    /// the file watcher goes on collecting, and the screen must not.
+    fn refresh_model(&mut self) {
+        let due = match self.model_built {
+            None => true,
+            Some(_) if cfg!(test) => true,
+            Some(_) if self.live == LiveState::Paused => false,
+            Some(at) => at.elapsed() >= MODEL_INTERVAL,
+        };
+        if due {
+            self.model = Model::build(self);
+            self.model_built = Some(Instant::now());
+        }
+    }
+
+    /// The selected drive, or the first of `order`.
+    pub fn selected_drive<'a>(
+        &self,
+        order: &[&'a crate::model::Drive],
+    ) -> Option<&'a crate::model::Drive> {
+        let named = |n: &String| order.iter().find(|d| d.name == *n);
+        self.drive
+            .as_ref()
+            .and_then(named)
+            .or(order.first())
+            .copied()
+    }
+
+    /// Where the selected volume is in the model's list.
+    pub fn selected_volume(&self) -> usize {
+        let at = |n: &String| self.model.volumes.iter().position(|v| v.mounts[0] == *n);
+        self.volume.as_ref().and_then(at).unwrap_or(0)
     }
 }
+
+/// How often the model is rebuilt. Graphs draw from the rings on every
+/// frame; figures that change faster than this can't be read anyway.
+const MODEL_INTERVAL: Duration = Duration::from_millis(250);
 
 pub fn run(opts: Options) -> Result<()> {
     let mut app = App::with_options(opts);
@@ -488,449 +554,216 @@ fn main_loop(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut Ap
 }
 
 pub(crate) fn handle_key(app: &mut App, key: KeyCode) {
-    // The settings overlay is shared by every view that offers it, so it
-    // claims the keyboard before any view-specific handler — otherwise the
-    // dense view's `s` would sort the file list behind an open dialog.
-    if app.show_settings && !app.show_help {
-        handle_settings_key(app, key);
-        return;
-    }
-
-    // Lite owns its whole key surface — the full TUI's tab cycling,
-    // digit jumps and SMART-interval nudges have no meaning there, and
-    // letting them through would silently mutate state the user can't
-    // see. The help overlay is shared, so it is handled first.
-    if app.view == ViewMode::Lite && !app.show_help {
-        handle_lite_key(app, key);
-        return;
-    }
-    if app.view == ViewMode::Dense && !app.show_help {
-        handle_dense_key(app, key);
-        return;
-    }
-
-    // While the help overlay is up, every key except `?` and `q` / `Esc`
-    // just dismisses it. Keeps the overlay from accidentally triggering
-    // tab switches underneath.
+    app.refresh_model();
     if app.show_help {
-        match key {
-            KeyCode::Char('?') | KeyCode::Char('q') | KeyCode::Esc => app.show_help = false,
-            KeyCode::Char('Q') => app.should_quit = true,
-            _ => app.show_help = false,
-        }
+        app.show_help = false;
         return;
     }
-
-    // Settings modal gets its own keymap. Keys are scoped to the
-    // settings list and don't leak into tab cycling. Space toggles
-    // column visibility / cycles the temp unit / cycles the SMART
-    // interval preset.
     if app.show_settings {
         handle_settings_key(app, key);
         return;
     }
-
-    match key {
-        KeyCode::Char('q') | KeyCode::Esc => app.should_quit = true,
-
-        KeyCode::Char('p') => {
-            app.live = match app.live {
-                LiveState::Live => LiveState::Paused,
-                LiveState::Paused => LiveState::Live,
-            };
-        }
-
-        KeyCode::Char('?') => {
-            app.show_help = true;
-        }
-
-        KeyCode::Char(',') => {
-            app.show_settings = !app.show_settings;
-            app.settings_cursor = 0;
-        }
-
-        // Shift+L drops to the minimal single-screen view. Lowercase `l`
-        // is already the vim-style right/selection key.
-        KeyCode::Char('L') => app.view = ViewMode::Lite,
-
-        // `V` cycles full → lite → dense → full, netwatch's convention.
-        // `L` above stays as the direct jump to Lite.
-        KeyCode::Char('v') | KeyCode::Char('V') => cycle_view(app),
-
-        // Force a SMART refresh on the next tick.
-        KeyCode::Char('r') | KeyCode::Char('R') => {
-            app.smart_refresh_requested = true;
-        }
-
-        // Nudge the SMART poll interval. `+` / `=` up, `-` / `_` down.
-        KeyCode::Char('+') | KeyCode::Char('=') => {
-            let next = app.smart_interval_secs.saturating_add(INTERVAL_STEP_SECS);
-            app.smart_interval_secs = next;
-            app.smart_interval_label = format_smart_label(next);
-            let collector_secs = app.smart.current_interval().as_secs();
-            if collector_secs != next {
-                app.smart.set_interval(Duration::from_secs(next));
-            }
-        }
-        KeyCode::Char('-') | KeyCode::Char('_') => {
-            let next = app
-                .smart_interval_secs
-                .saturating_sub(INTERVAL_STEP_SECS)
-                .max(MIN_SMART_INTERVAL_SECS);
-            app.smart_interval_secs = next;
-            app.smart_interval_label = format_smart_label(next);
-            app.smart.set_interval(Duration::from_secs(next));
-        }
-
-        // `0` resets to the upstream-conservative default.
-        KeyCode::Char('0') => {
-            app.smart_interval_secs = DEFAULT_SMART_INTERVAL_SECS;
-            app.smart_interval_label = format_smart_label(DEFAULT_SMART_INTERVAL_SECS);
-            app.smart
-                .set_interval(Duration::from_secs(DEFAULT_SMART_INTERVAL_SECS));
-            app.smart_refresh_requested = true;
-        }
-
-        // The Volumes tab's kind filter: all → apfs → mdraid → zfs → lvm,
-        // skipping kinds this machine has none of.
-        KeyCode::Char('f') if app.active_tab == TabId::Volumes => {
-            app.volume_filter = app.volume_filter.cycle(&app.volumes, 1);
-        }
-        KeyCode::Char('F') if app.active_tab == TabId::Volumes => {
-            app.volume_filter = app.volume_filter.cycle(&app.volumes, -1);
-        }
-
-        // Horizontal keys always change tab, on every tab (issue #13).
-        // Vertical keys move the active tab's selection, if it has one.
-        KeyCode::BackTab | KeyCode::Left | KeyCode::Char('h') => cycle_tab(app, -1),
-        KeyCode::Tab | KeyCode::Right | KeyCode::Char('l') => cycle_tab(app, 1),
-
-        // Only move a selection when the active tab actually displays it.
-        KeyCode::Up | KeyCode::Char('k') => {
-            if has_selection(app) {
-                move_selection(app, -1, 0);
-            }
-        }
-        KeyCode::Down | KeyCode::Char('j') => {
-            if has_selection(app) {
-                move_selection(app, 1, 0);
-            }
-        }
-        KeyCode::Home => {
-            if has_selection(app) {
-                move_selection(app, 0, -1);
-            }
-        }
-        KeyCode::End => {
-            if has_selection(app) {
-                move_selection(app, 0, 1);
-            }
-        }
-        KeyCode::PageUp => {
-            if has_selection(app) {
-                move_selection(app, -5, 0);
-            }
-        }
-        KeyCode::PageDown => {
-            if has_selection(app) {
-                move_selection(app, 5, 0);
-            }
-        }
-
-        // Digit keys 1-9 jump directly to tabs (this is the existing
-        // upstream behavior — kept identical so muscle memory works).
-        KeyCode::Char(c) if c.is_ascii_digit() && c != '0' => {
-            let idx = (c as u8 - b'1') as usize;
-            if let Some(t) = ALL_TABS.get(idx) {
-                app.active_tab = *t;
-            }
-        }
-
-        _ => {}
-    }
-
-    if app.active_tab == TabId::Hot {
-        clamp_hot_scroll(app);
-    }
-}
-
-/// Keep Hot Files' cursor inside its list and its scroll window following
-/// the cursor — the same job `clamp_dense_scroll` does for Dense's copy of
-/// this list.
-fn clamp_hot_scroll(app: &mut App) {
-    let count = app.hot_files.active_count();
-    if count == 0 {
-        app.hot_selected = 0;
-        app.hot_offset = 0;
-        return;
-    }
-    app.hot_selected = app.hot_selected.min(count - 1);
-    // `last_area` is the whole terminal (see `draw`); the Full-view tab body
-    // is what's left after the 1-row header, 2-row tab bar and 2-row footer
-    // in `draw_inner`'s Layout — 5 rows of chrome, mirrored here rather than
-    // threaded through as a parameter.
-    let content_h = app.last_area.height.saturating_sub(5);
-    let content = Rect::new(0, 0, app.last_area.width, content_h);
-    let visible = (tabs::hot::visible_rows(app, content) as usize).max(1);
-    if app.hot_selected < app.hot_offset {
-        app.hot_offset = app.hot_selected;
-    } else if app.hot_selected >= app.hot_offset + visible {
-        app.hot_offset = app.hot_selected + 1 - visible;
-    }
-    app.hot_offset = app.hot_offset.min(count.saturating_sub(visible.min(count)));
-}
-
-/// Lite's complete key surface.
-///
-/// Six keys are advertised in the footer (`q p / ↵ L ?`); navigation and
-/// `Esc` are deliberately unadvertised because they are conventions from
-/// `less`/`vim`/`top`, and the `?` overlay lists them. The design handoff
-/// specified five keys and no way to move the selection or leave the
-/// filter — see the implementation plan for why that count was wrong.
-fn handle_lite_key(app: &mut App, key: KeyCode) {
-    use crate::ui::lite;
-
-    // Filter input swallows printable keys, so it has to be checked
-    // before anything that binds a letter.
-    if app.lite.filter_input {
-        match key {
-            KeyCode::Esc => {
-                app.lite.filter_input = false;
-                app.lite.filter_text.clear();
-                app.lite.selected = 0;
-                app.lite.offset = 0;
-            }
-            // Commit the filter but keep it applied — the list stays
-            // narrowed so ↵ can then open detail on a match.
-            KeyCode::Enter => app.lite.filter_input = false,
-            KeyCode::Backspace => {
-                app.lite.filter_text.pop();
-                app.lite.selected = 0;
-                app.lite.offset = 0;
-            }
-            KeyCode::Char(c) => {
-                app.lite.filter_text.push(c);
-                app.lite.selected = 0;
-                app.lite.offset = 0;
-            }
-            _ => {}
-        }
-        return;
-    }
-
-    let count = lite::filter_rows(lite::collect_rows(app), &app.lite.filter_text).len();
-    let visible = lite::Layout::new(app.last_area).visible_files(app.lite.detail_open);
-
-    match key {
-        KeyCode::Char('q') => app.should_quit = true,
-        KeyCode::Char('L') => {
-            app.view = ViewMode::Full;
-            app.lite.detail_open = false;
-            app.lite.filter_input = false;
-        }
-        KeyCode::Char('v') | KeyCode::Char('V') => {
-            app.lite.filter_input = false;
-            cycle_view(app);
-        }
-        KeyCode::Char('?') => app.show_help = true,
-        KeyCode::Char('p') => {
-            app.live = match app.live {
-                LiveState::Live => LiveState::Paused,
-                LiveState::Paused => LiveState::Live,
-            };
-        }
-        KeyCode::Char('/') => {
-            app.lite.filter_input = true;
-            app.lite.filter_text.clear();
-        }
-        KeyCode::Enter => app.lite.detail_open = !app.lite.detail_open,
-        KeyCode::Esc => {
-            // Esc unwinds one layer at a time: detail, then the filter.
-            // Only when neither is open does it mean "quit", matching
-            // the full TUI.
-            if app.lite.detail_open {
-                app.lite.detail_open = false;
-            } else if !app.lite.filter_text.is_empty() {
-                app.lite.filter_text.clear();
-                app.lite.selected = 0;
-                app.lite.offset = 0;
-            } else {
-                app.should_quit = true;
-            }
-        }
-        KeyCode::Down | KeyCode::Char('j') if count > 0 => {
-            app.lite.selected = (app.lite.selected + 1).min(count - 1);
-        }
-        KeyCode::Up | KeyCode::Char('k') => {
-            app.lite.selected = app.lite.selected.saturating_sub(1);
-        }
-        KeyCode::Home => app.lite.selected = 0,
-        KeyCode::End => app.lite.selected = count.saturating_sub(1),
-        _ => {}
-    }
-
-    clamp_lite_scroll(app, count, visible);
-}
-
-/// Keys for the dense view.
-///
-/// It owns its whole key surface for the same reason Lite does: the
-/// 8-tab view's tab cycling and digit jumps have no meaning against six
-/// boxes, and letting them through would mutate state the user can't
-/// see. Everything it does bind is advertised in a box border.
-fn handle_dense_key(app: &mut App, key: KeyCode) {
-    use crate::ui::dense;
-
-    // Filter input swallows printable keys, so it is checked before
+    // Typing a filter takes every printable key, so it comes before
     // anything that binds a letter.
-    if app.dense.filter_input {
+    if app.filter_input {
         match key {
             KeyCode::Esc => {
-                app.dense.filter_input = false;
-                app.dense.filter_text.clear();
-                app.dense.selected = 0;
-                app.dense.offset = 0;
+                app.filter_input = false;
+                app.filter.clear();
             }
-            KeyCode::Enter => app.dense.filter_input = false,
+            KeyCode::Enter => app.filter_input = false,
             KeyCode::Backspace => {
-                app.dense.filter_text.pop();
-                app.dense.selected = 0;
-                app.dense.offset = 0;
+                app.filter.pop();
             }
-            KeyCode::Char(c) => {
-                app.dense.filter_text.push(c);
-                app.dense.selected = 0;
-                app.dense.offset = 0;
-            }
+            KeyCode::Char(c) => app.filter.push(c),
             _ => {}
         }
         return;
     }
 
-    let count = dense::sorted_rows(app).len();
-
+    let full = app.view == ViewMode::Full;
+    let on_files = !full || app.active_tab == TabId::Files;
     match key {
         KeyCode::Char('q') => app.should_quit = true,
-        KeyCode::Char('v') | KeyCode::Char('V') => {
-            app.dense.filter_input = false;
-            cycle_view(app);
-        }
-        KeyCode::Char('L') => {
-            app.view = ViewMode::Lite;
-            app.dense.filter_input = false;
-        }
-        // The dense view carries the settings overlay, unlike Lite: it is a
-        // whole-screen replacement for the 8-tab view rather than a
-        // deliberately six-key one, so the dials have to be reachable
-        // without leaving it.
+        KeyCode::Esc => unwind(app),
+        KeyCode::Char('?') => app.show_help = true,
         KeyCode::Char(',') => {
             app.show_settings = true;
             app.settings_cursor = 0;
         }
-        KeyCode::Char('?') => app.show_help = true,
         KeyCode::Char('p') => {
             app.live = match app.live {
                 LiveState::Live => LiveState::Paused,
                 LiveState::Paused => LiveState::Live,
             };
         }
-        KeyCode::Char('/') => {
-            app.dense.filter_input = true;
-            app.dense.filter_text.clear();
-        }
-        KeyCode::Char('s') => app.dense.sort = app.dense.sort.next(),
-        // Zoom a box to fill the screen — the same digit its border already
-        // shows. Pressing the zoomed box's own key again restores the grid.
-        KeyCode::Char(c) if dense::DenseBox::from_digit(c).is_some() => {
-            let b = dense::DenseBox::from_digit(c);
-            app.dense.zoomed = if app.dense.zoomed == b { None } else { b };
-        }
-        KeyCode::Esc => {
-            if !app.dense.filter_text.is_empty() {
-                app.dense.filter_text.clear();
-                app.dense.selected = 0;
-                app.dense.offset = 0;
-            } else if app.dense.zoomed.is_some() {
-                app.dense.zoomed = None;
+        // `V` walks full, lite, dense, netwatch's convention. `L` jumps to
+        // Lite and back.
+        KeyCode::Char('v' | 'V') => show_view(app, app.view.next()),
+        KeyCode::Char('L') => {
+            let to = if app.view == ViewMode::Lite {
+                ViewMode::Full
             } else {
-                app.should_quit = true;
+                ViewMode::Lite
+            };
+            show_view(app, to);
+        }
+
+        KeyCode::Char('r' | 'R') => app.smart_refresh_requested = true,
+        KeyCode::Char('+' | '=') => {
+            set_smart_interval(app, app.smart_interval_secs + INTERVAL_STEP_SECS);
+        }
+        KeyCode::Char('-' | '_') => {
+            let next = app.smart_interval_secs.saturating_sub(INTERVAL_STEP_SECS);
+            set_smart_interval(app, next.max(MIN_SMART_INTERVAL_SECS));
+        }
+        KeyCode::Char('0') => {
+            set_smart_interval(app, DEFAULT_SMART_INTERVAL_SECS);
+            app.smart_refresh_requested = true;
+        }
+
+        // Files are what there is to search, so `/` elsewhere goes there.
+        KeyCode::Char('/') => {
+            if full {
+                app.active_tab = TabId::Files;
+            }
+            app.filter_input = true;
+            app.filter.clear();
+        }
+        KeyCode::Char('s') if on_files => app.files.sort = app.files.sort.next(),
+        KeyCode::Char('s') if app.active_tab == TabId::Io => app.io_sort = app.io_sort.next(),
+        KeyCode::Char('g') if full && on_files => app.files.flat = !app.files.flat,
+
+        KeyCode::Char(c @ '1'..='9') if full => {
+            if let Some(t) = TabId::from_digit(c) {
+                app.active_tab = t;
             }
         }
-        KeyCode::Down | KeyCode::Char('j') if count > 0 => {
-            app.dense.selected = (app.dense.selected + 1).min(count - 1);
+        KeyCode::Char(c @ '1'..='6') if app.view == ViewMode::Dense => {
+            let n = c as u8 - b'0';
+            app.zoomed = (app.zoomed != Some(n)).then_some(n);
         }
-        KeyCode::Up | KeyCode::Char('k') => {
-            app.dense.selected = app.dense.selected.saturating_sub(1);
-        }
-        KeyCode::Home => app.dense.selected = 0,
-        KeyCode::End => app.dense.selected = count.saturating_sub(1),
+        // Sideways always changes tab, on every tab (issue #13).
+        KeyCode::BackTab | KeyCode::Left | KeyCode::Char('h') if full => cycle_tab(app, -1),
+        KeyCode::Tab | KeyCode::Right | KeyCode::Char('l') if full => cycle_tab(app, 1),
+
+        KeyCode::Up | KeyCode::Char('k') => move_selection(app, Step::By(-1)),
+        KeyCode::Down | KeyCode::Char('j') => move_selection(app, Step::By(1)),
+        KeyCode::PageUp => move_selection(app, Step::By(-5)),
+        KeyCode::PageDown => move_selection(app, Step::By(5)),
+        KeyCode::Home => move_selection(app, Step::First),
+        KeyCode::End => move_selection(app, Step::Last),
+        KeyCode::Enter => open(app),
         _ => {}
     }
-
-    // Computed after the match so a zoom toggled by this same keypress is
-    // already reflected — zooming into Files changes how many rows fit.
-    let visible = dense::visible_files(app, app.last_area);
-    clamp_dense_scroll(app, count, visible);
 }
 
-/// Keep the selection inside the file box's visible window.
-fn clamp_dense_scroll(app: &mut App, count: usize, visible: u16) {
-    let st = &mut app.dense;
-    if count == 0 || visible == 0 {
-        st.selected = 0;
-        st.offset = 0;
+/// Esc closes one thing at a time, and quits when nothing is open.
+fn unwind(app: &mut App) {
+    let on_files = app.view != ViewMode::Full || app.active_tab == TabId::Files;
+    if on_files && app.files.detail {
+        app.files.detail = false;
+    } else if app.view == ViewMode::Full && app.active_tab == TabId::Drives && app.raw_open {
+        app.raw_open = false;
+    } else if on_files && !app.filter.is_empty() {
+        app.filter.clear();
+    } else if app.view == ViewMode::Dense && app.zoomed.is_some() {
+        app.zoomed = None;
+    } else {
+        app.should_quit = true;
+    }
+}
+
+fn set_smart_interval(app: &mut App, secs: u64) {
+    app.smart_interval_secs = secs;
+    app.smart_interval_label = format_smart_label(secs);
+    app.smart.set_interval(Duration::from_secs(secs));
+}
+
+#[derive(Clone, Copy)]
+enum Step {
+    By(isize),
+    First,
+    Last,
+}
+
+impl Step {
+    fn from(self, at: usize, len: usize) -> usize {
+        let last = len.saturating_sub(1);
+        match self {
+            Step::First => 0,
+            Step::Last => last,
+            Step::By(n) => at.saturating_add_signed(n).min(last),
+        }
+    }
+}
+
+/// Move the selection of the list on screen. Every tab draws one.
+fn move_selection(app: &mut App, step: Step) {
+    if app.view != ViewMode::Full || app.active_tab == TabId::Files {
+        let list = files::selectable(app);
+        let at = files::position(app, &list);
+        if let Some(next) = list.get(step.from(at, list.len())) {
+            app.files.sel = Some(next.clone());
+        }
         return;
     }
-    st.selected = st.selected.min(count - 1);
-    let visible = visible as usize;
-    if st.selected < st.offset {
-        st.offset = st.selected;
-    } else if st.selected >= st.offset + visible {
-        st.offset = st.selected + 1 - visible;
-    }
-    st.offset = st.offset.min(count.saturating_sub(visible.min(count)));
+    let drives = match app.active_tab {
+        TabId::Overview | TabId::Insights => {
+            app.finding = step.from(app.finding, app.model.findings.len());
+            return;
+        }
+        TabId::Volumes => {
+            let next = step.from(app.selected_volume(), app.model.volumes.len());
+            app.volume = app.model.volumes.get(next).map(|v| v.mounts[0].clone());
+            return;
+        }
+        TabId::Io => tabs::io::order(app),
+        _ => app.model.worst_first(),
+    };
+    let at = app
+        .selected_drive(&drives)
+        .and_then(|s| drives.iter().position(|d| d.name == s.name));
+    let next = drives.get(step.from(at.unwrap_or(0), drives.len()));
+    app.drive = next.map(|d| d.name.clone());
 }
 
-/// Keep the selection inside the visible window, and — when detail is
-/// open — far enough from the bottom that its three rows fit before the
-/// prompt row.
-fn clamp_lite_scroll(app: &mut App, count: usize, visible: u16) {
-    let lite = &mut app.lite;
-    if count == 0 {
-        lite.selected = 0;
-        lite.offset = 0;
+/// Enter: go to where the selected thing is explained.
+fn open(app: &mut App) {
+    if app.view != ViewMode::Full || app.active_tab == TabId::Files {
+        app.files.detail = !app.files.detail && !files::selectable(app).is_empty();
         return;
     }
-    lite.selected = lite.selected.min(count - 1);
-    let visible = visible.max(1) as usize;
-
-    if lite.selected < lite.offset {
-        lite.offset = lite.selected;
+    match app.active_tab {
+        TabId::Overview | TabId::Insights => {
+            let at = app.finding.min(app.model.findings.len().saturating_sub(1));
+            let Some(target) = app.model.findings.get(at).map(|i| i.target.clone()) else {
+                return;
+            };
+            app.active_tab = target.tab();
+            match target {
+                Target::Drive(d) | Target::Io(d) => app.drive = Some(d),
+                Target::Volume(v) => app.volume = Some(v),
+                Target::Volumes => {}
+            }
+        }
+        TabId::Drives => app.raw_open = !app.raw_open,
+        TabId::Volumes => {
+            let v = app.model.volumes.get(app.selected_volume());
+            let under = v.and_then(|v| v.disks().first().map(|d| d.to_string()));
+            if under.is_some() {
+                app.drive = under;
+                app.active_tab = TabId::Drives;
+            }
+        }
+        TabId::Io => {
+            app.drive = app
+                .selected_drive(&tabs::io::order(app))
+                .map(|d| d.name.clone());
+            app.active_tab = TabId::Drives;
+        }
+        TabId::Files => {}
     }
-    // The detail block consumes rows *below* the selected row, so when
-    // it's open the selection must sit at least DETAIL_ROWS above the
-    // window bottom. `visible` already excludes those rows, so the same
-    // arithmetic covers both cases.
-    if lite.selected >= lite.offset + visible {
-        lite.offset = lite.selected + 1 - visible;
-    }
-    let max_offset = count.saturating_sub(visible);
-    lite.offset = lite.offset.min(max_offset);
-}
-
-/// True when ↑↓ (and Home/End/PageUp/PageDown) have something to move:
-/// the tabs that draw a selection. Devices and SMART draw
-/// `selected_device`, FS draws `selected_fs`, Hot Files draws its own list.
-///
-/// A tab belongs here only if it draws the selection. Volumes and Overview
-/// used to be listed without drawing one, so ↑↓ on them silently changed
-/// `selected_device`, and Devices/SMART showed a different device the next
-/// time either was opened (issue #13).
-fn has_selection(app: &App) -> bool {
-    matches!(
-        app.active_tab,
-        TabId::Devices | TabId::Smart | TabId::Fs | TabId::Hot
-    )
 }
 
 // Settings modal: how many rows in the dialog. Kept as a constant so
@@ -1061,7 +894,7 @@ fn handle_settings_key(app: &mut App, key: KeyCode) {
                 // the views through the menu rather than the keybinding.
                 // The overlay stays open across the switch, so the next
                 // press keeps cycling and you can see each view behind it.
-                9 => cycle_view(app),
+                9 => app.view = app.view.next(),
                 // Graph style and fade live in the same kind of global as
                 // the theme, for the same reason.
                 10 => {
@@ -1074,39 +907,6 @@ fn handle_settings_key(app: &mut App, key: KeyCode) {
             }
         }
         _ => {}
-    }
-}
-
-/// Move the per-tab selection. `dy` is the relative step (-1 for up,
-/// +1 for down, ±5 for page jumps). `mode` selects jump-to-end: -1
-/// for Home (first), +1 for End (last), 0 for relative step.
-/// Wraps around at the boundaries so the user can't get stuck.
-///
-/// Only called from behind `has_selection`, so every tab it can be reached
-/// from has one of these three counters to move — there is no catch-all
-/// fallback to `selected_device` for a tab that doesn't actually use it.
-fn move_selection(app: &mut App, dy: i32, mode: i32) {
-    let (cur, len) = match app.active_tab {
-        TabId::Fs => (app.selected_fs, app.filesystems.len()),
-        TabId::Hot => (app.hot_selected, app.hot_files.active_count()),
-        _ => (app.selected_device, app.devices.len()),
-    };
-    if len == 0 {
-        return;
-    }
-    let next: usize = if mode == -1 {
-        0
-    } else if mode == 1 {
-        len - 1
-    } else {
-        let n = len as i32;
-        let r = ((cur as i32 + dy) % n + n) % n;
-        r as usize
-    };
-    match app.active_tab {
-        TabId::Fs => app.selected_fs = next,
-        TabId::Hot => app.hot_selected = next,
-        _ => app.selected_device = next,
     }
 }
 
@@ -1143,107 +943,57 @@ fn format_refresh_label(ms: u64) -> String {
     }
 }
 
-/// Footer hint label for the +/- interval keys. Shows the step size in
-/// seconds so users know the magnitude of the nudge without opening the
-/// help overlay.
-fn step_label() -> String {
-    format!("±{}s", INTERVAL_STEP_SECS)
-}
-
 fn draw(f: &mut ratatui::Frame, app: &mut App) {
-    // Stash the area so the Lite key handler can resolve its layout
-    // between frames. Done before the 0×0 guard so a resize to nothing
-    // and back doesn't leave a stale size behind.
     app.last_area = f.area();
+    app.refresh_model();
     draw_inner(f, app);
     crate::sanitize::scrub_buffer(f.buffer_mut());
 }
 
 fn draw_inner(f: &mut ratatui::Frame, app: &App) {
-    // Defensive: ratatui 0.29 panics on any draw into a Rect with
-    // width=0 or height=0 (Buffer::cell_mut bounds check at
-    // buffer.rs:253). Some terminals report a 0×0 size for the first
-    // ~1 frame after EnterAlternateScreen — most often when stdin is a
-    // pty but stdout sizing hasn't propagated yet. Skip the frame and
-    // wait for the next tick; the event loop polls at 50ms so the user
-    // sees no perceptible delay.
+    // Some terminals report 0×0 for the first frame after the alternate
+    // screen opens, and ratatui panics on drawing into that.
     let full = f.area();
     if full.width == 0 || full.height == 0 {
         return;
     }
-    // Paint the whole canvas with the terminal-bg before chrome draws, so
-    // unfilled regions don't show through with the host terminal's default.
-    f.render_widget(Paragraph::new("").style(Style::default().bg(p::bg())), full);
-
-    // Lite is a whole-screen view: no header, no tab bar, no footer
-    // chrome. It draws its own 24 rows and nothing else.
-    if app.view == ViewMode::Lite {
-        crate::ui::lite::render(f, app, full);
-        if app.show_help {
-            draw_lite_help_overlay(f, full);
+    f.render_widget(
+        Paragraph::new("").style(Style::default().bg(p::bg()).fg(p::fg())),
+        full,
+    );
+    let buf = f.buffer_mut();
+    match app.view {
+        ViewMode::Lite => crate::ui::lite::draw(buf, full, app),
+        ViewMode::Dense => crate::ui::dense::draw(buf, full, app),
+        ViewMode::Full if full.width < FULL_MIN_W || full.height < FULL_MIN_H => {
+            draw_too_small(f, full);
+            return;
         }
-        return;
-    }
-
-    // The dense view goes further: its boxes tile every row, and the
-    // identity, hotkeys and paging that would need chrome live inside
-    // the borders instead.
-    if app.view == ViewMode::Dense {
-        crate::ui::dense::render(f, full, app);
-        if app.show_settings {
-            draw_settings_overlay(f, full, app);
+        ViewMode::Full => {
+            chrome::header(buf, full, app);
+            chrome::tabs(buf, full, app);
+            chrome::verdict(buf, full, 2, app, Some(app.active_tab));
+            let content = Rect {
+                y: full.y + 3,
+                height: full.height - 4,
+                ..full
+            };
+            tabs::draw(buf, content, app);
+            chrome::footer(buf, full, &tabs::keys(app));
         }
-        if app.show_help {
-            draw_dense_help_overlay(f, full);
-        }
-        return;
     }
-
-    if full.width < FULL_MIN_W || full.height < FULL_MIN_H {
-        draw_too_small(f, full);
-        return;
-    }
-
-    let layout = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(1), // header
-            Constraint::Length(2), // tab bar (labels + underline)
-            Constraint::Min(1),    // content
-            Constraint::Length(2), // footer (divider + text)
-        ])
-        .split(full);
-
-    chrome::draw_header(f, layout[0], &app.host, app.live);
-    chrome::draw_tab_bar(f, layout[1], app.active_tab, app.insights.len());
-    let content = Rect {
-        x: layout[2].x,
-        y: layout[2].y,
-        width: layout[2].width,
-        height: layout[2].height,
-    };
-    tabs::draw(f, content, app);
-
-    let step = step_label();
-    let extra: Vec<(char, &str)> = vec![
-        ('r', "Refresh"),
-        ('+', app.smart_interval_label.as_str()),
-        ('-', step.as_str()),
-    ];
-    chrome::draw_footer(f, layout[3], &extra);
-
-    if app.show_help {
-        draw_help_overlay(f, full);
-    }
-
     if app.show_settings {
         draw_settings_overlay(f, full, app);
     }
+    if app.show_help {
+        chrome::help(f.buffer_mut(), full, app.view);
+    }
 }
 
-/// The smallest terminal the full view lays out in: five rows of chrome
-/// leave seven for a tab. Below it the view says so instead of drawing a
-/// clipped tab, as netwatch's dense view does. Lite and Dense have no floor.
+/// The smallest terminal the full view lays out in: four rows of header and
+/// footer leave eight for a tab. Below it the view says so instead of
+/// drawing a clipped tab, as netwatch's dense view does. Lite and Dense have
+/// no floor.
 const FULL_MIN_W: u16 = 40;
 const FULL_MIN_H: u16 = 12;
 
@@ -1272,229 +1022,6 @@ fn draw_too_small(f: &mut ratatui::Frame, area: Rect) {
     );
 }
 
-fn draw_help_overlay(f: &mut ratatui::Frame, area: Rect) {
-    use ratatui::style::Modifier;
-    use ratatui::text::{Line, Span};
-    use ratatui::widgets::{Block, Borders, Clear, Paragraph};
-
-    // See comment in `draw()` — ratatui 0.29 panics on 0×0 rects.
-    if area.width < 4 || area.height < 4 {
-        return;
-    }
-
-    let popup_w = 60u16.min(area.width.saturating_sub(4));
-    // 22 content lines plus the two border rows. The list already filled
-    // the box exactly before `L` was added, so this has to grow with it
-    // or the last line silently drops off.
-    let popup_h = 24u16.min(area.height.saturating_sub(4));
-    let x = area.x + (area.width.saturating_sub(popup_w)) / 2;
-    let y = area.y + (area.height.saturating_sub(popup_h)) / 2;
-    let popup = Rect {
-        x,
-        y,
-        width: popup_w,
-        height: popup_h,
-    };
-    if popup.width == 0 || popup.height == 0 {
-        return;
-    }
-
-    f.render_widget(Clear, popup);
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(p::cyan()))
-        .title(Span::styled(
-            " DiskWatch — key bindings ",
-            Style::default().fg(p::cyan()).add_modifier(Modifier::BOLD),
-        ))
-        .style(Style::default().bg(p::bg()));
-    let inner = block.inner(popup);
-    f.render_widget(block, popup);
-
-    let key = |k: &'static str| {
-        Span::styled(
-            format!(" {:<10}", k),
-            Style::default().fg(p::cyan()).add_modifier(Modifier::BOLD),
-        )
-    };
-    let desc = |d: &'static str| Span::styled(d, Style::default().fg(p::fg()));
-
-    let lines = vec![
-        Line::from(""),
-        Line::from(vec![key("Tab / ←→ / h l"), desc("previous / next tab")]),
-        Line::from(vec![key("Shift+Tab"), desc("previous tab")]),
-        Line::from(vec![key("1 — 8"), desc("jump directly to tab N")]),
-        Line::from(""),
-        Line::from(vec![
-            key("↑ ↓ / j k"),
-            desc("move device / fs / file selection"),
-        ]),
-        Line::from(vec![key("Home End"), desc("jump to first / last")]),
-        Line::from(vec![key("PgUp PgDn"), desc("jump by 5")]),
-        Line::from(vec![key("f F"), desc("Volumes: filter by kind")]),
-        Line::from(""),
-        Line::from(vec![key("r"), desc("force SMART refresh now")]),
-        Line::from(vec![key("+ -"), desc("nudge SMART poll interval")]),
-        Line::from(vec![key("0"), desc("reset interval to 5 min (default)")]),
-        Line::from(""),
-        Line::from(vec![key("p"), desc("pause / resume live updates")]),
-        Line::from(vec![key("L"), desc("switch to Lite — one 80×24 screen")]),
-        Line::from(vec![key("V"), desc("cycle view: full → lite → dense")]),
-        Line::from(vec![key("?"), desc("toggle this help")]),
-        Line::from(vec![
-            key(","),
-            desc("settings — toggle columns / units / interval"),
-        ]),
-        Line::from(vec![key("q / Esc"), desc("quit")]),
-        Line::from(""),
-        Line::from(Span::styled(
-            "  press any key to dismiss",
-            Style::default().fg(p::dim()),
-        )),
-    ];
-    f.render_widget(Paragraph::new(lines), inner);
-}
-
-/// Lite's `?` overlay. Separate from the full TUI's because Lite binds a
-/// different set — and because this is where the unadvertised keys are
-/// documented, which is the whole justification for keeping the footer to
-/// six. Returns to the same screen; never a seventh view.
-fn draw_lite_help_overlay(f: &mut ratatui::Frame, area: Rect) {
-    use ratatui::style::Modifier;
-    use ratatui::text::{Line, Span};
-    use ratatui::widgets::{Block, Borders, Clear, Paragraph};
-
-    if area.width < 4 || area.height < 4 {
-        return;
-    }
-
-    let popup_w = 54u16.min(area.width.saturating_sub(4));
-    // 13 content lines plus two border rows, capped so it still fits
-    // inside Lite's own 24-row floor.
-    let popup_h = 15u16.min(area.height.saturating_sub(4));
-    let popup = Rect {
-        x: area.x + (area.width.saturating_sub(popup_w)) / 2,
-        y: area.y + (area.height.saturating_sub(popup_h)) / 2,
-        width: popup_w,
-        height: popup_h,
-    };
-    if popup.width == 0 || popup.height == 0 {
-        return;
-    }
-
-    f.render_widget(Clear, popup);
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(p::cyan()))
-        .title(Span::styled(
-            " DiskWatch Lite — key bindings ",
-            Style::default().fg(p::cyan()).add_modifier(Modifier::BOLD),
-        ))
-        .style(Style::default().bg(p::bg()));
-    let inner = block.inner(popup);
-    f.render_widget(block, popup);
-
-    let key = |k: &'static str| {
-        Span::styled(
-            format!(" {:<10}", k),
-            Style::default().fg(p::cyan()).add_modifier(Modifier::BOLD),
-        )
-    };
-    let desc = |d: &'static str| Span::styled(d, Style::default().fg(p::fg()));
-
-    let lines = vec![
-        Line::from(vec![key("↑ ↓ / j k"), desc("move selection")]),
-        Line::from(vec![key("↵"), desc("expand / collapse detail")]),
-        Line::from(vec![key("/"), desc("filter by file or path")]),
-        Line::from(vec![key("Esc"), desc("close detail, then filter")]),
-        Line::from(vec![key("Home End"), desc("first / last row")]),
-        Line::from(""),
-        Line::from(vec![key("p"), desc("pause / resume")]),
-        Line::from(vec![key("V"), desc("cycle view: full → lite → dense")]),
-        Line::from(vec![key("L"), desc("back to the full 8-tab view")]),
-        Line::from(vec![key("q"), desc("quit")]),
-        Line::from(""),
-        Line::from(Span::styled(
-            // Lite has no settings overlay — six keys is the point. Say
-            // where the dials are rather than leaving them undiscoverable.
-            "  theme + graph style: V or L, then ,  (or --graph dots)",
-            Style::default().fg(p::dim()),
-        )),
-        Line::from(Span::styled(
-            "  read-only: diskwatch never deletes or trims",
-            Style::default().fg(p::dim()),
-        )),
-        Line::from(Span::styled(
-            "  press any key to dismiss",
-            Style::default().fg(p::dim()),
-        )),
-    ];
-    f.render_widget(Paragraph::new(lines), inner);
-}
-
-fn draw_dense_help_overlay(f: &mut ratatui::Frame, area: Rect) {
-    use ratatui::style::Modifier;
-    use ratatui::text::{Line, Span};
-    use ratatui::widgets::{Block, Borders, Clear, Paragraph};
-
-    if area.width < 4 || area.height < 4 {
-        return;
-    }
-    let popup_w = 62u16.min(area.width.saturating_sub(4));
-    let popup_h = 17u16.min(area.height.saturating_sub(4));
-    let popup = Rect {
-        x: area.x + (area.width.saturating_sub(popup_w)) / 2,
-        y: area.y + (area.height.saturating_sub(popup_h)) / 2,
-        width: popup_w,
-        height: popup_h,
-    };
-    if popup.width == 0 || popup.height == 0 {
-        return;
-    }
-    f.render_widget(Clear, popup);
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(p::cyan()))
-        .title(Span::styled(
-            " DiskWatch Dense — key bindings ",
-            Style::default().fg(p::cyan()).add_modifier(Modifier::BOLD),
-        ))
-        .style(Style::default().bg(p::bg()));
-    let inner = block.inner(popup);
-    f.render_widget(block, popup);
-
-    let key = |k: &'static str| {
-        Span::styled(
-            format!(" {:<10}", k),
-            Style::default().fg(p::cyan()).add_modifier(Modifier::BOLD),
-        )
-    };
-    let desc = |d: &'static str| Span::styled(d, Style::default().fg(p::fg()));
-    let note = |d: &'static str| Line::from(Span::styled(d, Style::default().fg(p::dim())));
-
-    let lines = vec![
-        Line::from(vec![key("↑ ↓ / j k"), desc("move selection in files")]),
-        Line::from(vec![key("/"), desc("filter by file or path")]),
-        Line::from(vec![key("s"), desc("cycle sort: events / total / name")]),
-        Line::from(vec![key("Home End"), desc("first / last row")]),
-        Line::from(vec![
-            key("1-6"),
-            desc("zoom the matching box full-screen, again to restore"),
-        ]),
-        Line::from(""),
-        Line::from(vec![key("p"), desc("pause / resume")]),
-        Line::from(vec![key("V"), desc("cycle view: full → lite → dense")]),
-        Line::from(vec![key("L"), desc("jump straight to Lite")]),
-        Line::from(vec![key(","), desc("settings (theme, view, graphs)")]),
-        Line::from(vec![key("q"), desc("quit")]),
-        Line::from(""),
-        note("  util needs /proc/diskstats — macOS shows --"),
-        note("  latency buckets sample per-tick means, not per-op"),
-        note("  press any key to dismiss"),
-    ];
-    f.render_widget(Paragraph::new(lines), inner);
-}
-
 /// Popup width, and the columns the row renderer gives to the label.
 /// The value gets whatever is left, which is why several values below are
 /// written tersely — see `settings_values_fit_their_column`.
@@ -1517,7 +1044,7 @@ fn settings_rows(app: &App) -> Vec<(&'static str, String)> {
     let off = "[ ]";
     vec![
         (
-            "Overview  DEVICES — SIZE column",
+            "Volumes: SIZE column",
             (if app.visible_columns.contains(VisibleColumns::SIZE) {
                 on
             } else {
@@ -1526,7 +1053,7 @@ fn settings_rows(app: &App) -> Vec<(&'static str, String)> {
             .to_string(),
         ),
         (
-            "Overview  DEVICES — FREE column",
+            "Volumes: FREE column",
             (if app.visible_columns.contains(VisibleColumns::FREE) {
                 on
             } else {
@@ -1535,7 +1062,7 @@ fn settings_rows(app: &App) -> Vec<(&'static str, String)> {
             .to_string(),
         ),
         (
-            "Overview  DEVICES — USED % column",
+            "Volumes: FULL column",
             (if app.visible_columns.contains(VisibleColumns::USED_PCT) {
                 on
             } else {
@@ -1544,7 +1071,7 @@ fn settings_rows(app: &App) -> Vec<(&'static str, String)> {
             .to_string(),
         ),
         (
-            "Overview  DEVICES — TEMP column",
+            "Overview, drives: TEMP column",
             (if app.visible_columns.contains(VisibleColumns::TEMP) {
                 on
             } else {
@@ -1553,7 +1080,7 @@ fn settings_rows(app: &App) -> Vec<(&'static str, String)> {
             .to_string(),
         ),
         (
-            "Overview  DEVICES — SMART column",
+            "Overview, drives: HEALTH column",
             (if app.visible_columns.contains(VisibleColumns::SMART) {
                 on
             } else {
@@ -1673,10 +1200,13 @@ fn draw_settings_overlay(f: &mut ratatui::Frame, area: Rect, app: &App) {
     f.render_widget(Clear, popup);
     let block = Block::default()
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(p::cyan()))
+        .border_type(ratatui::widgets::BorderType::Rounded)
+        .border_style(Style::default().fg(p::faint()))
         .title(Span::styled(
-            " DiskWatch — settings ",
-            Style::default().fg(p::cyan()).add_modifier(Modifier::BOLD),
+            " diskwatch settings ",
+            Style::default()
+                .fg(p::strong())
+                .add_modifier(Modifier::BOLD),
         ))
         .style(Style::default().bg(p::bg()));
     let inner = block.inner(popup);
@@ -1699,16 +1229,16 @@ fn draw_settings_overlay(f: &mut ratatui::Frame, area: Rect, app: &App) {
             width = SETTINGS_MARKER_W as usize
         );
         let is_cycle = i >= SETTINGS_FIRST_CYCLE;
-        let label_color = if is_cycle { p::yellow() } else { p::fg() };
+        let label_color = p::fg();
         let value_color = if is_cycle {
-            p::cyan()
+            p::strong()
         } else if value.contains("[x]") {
             p::green()
         } else {
             p::dim()
         };
         let marker_color = if i == app.settings_cursor {
-            p::br_white()
+            p::strong()
         } else {
             p::dim()
         };
@@ -1723,7 +1253,7 @@ fn draw_settings_overlay(f: &mut ratatui::Frame, area: Rect, app: &App) {
             // degrade to a visible ellipsis rather than a silent shear
             // that reads as a typo.
             Span::styled(
-                crate::ui::lite::truncate_end(value, settings_value_w()),
+                crate::ui::format::cut_end(value, settings_value_w() as usize),
                 Style::default().fg(value_color),
             ),
         ]));
@@ -1738,7 +1268,7 @@ fn draw_settings_overlay(f: &mut ratatui::Frame, area: Rect, app: &App) {
             p::dim()
         };
         lines.push(Line::from(Span::styled(
-            crate::ui::lite::truncate_end(text, popup_w.saturating_sub(2)),
+            crate::ui::format::cut_end(text, popup_w.saturating_sub(2) as usize),
             Style::default().fg(color),
         )));
     }
@@ -1746,28 +1276,433 @@ fn draw_settings_overlay(f: &mut ratatui::Frame, area: Rect, app: &App) {
     f.render_widget(Paragraph::new(lines), inner);
 }
 
-fn read_host(device_count: usize) -> HostInfo {
-    let hostname = System::host_name().unwrap_or_else(|| "localhost".to_string());
-    let name = System::name().unwrap_or_else(|| "unknown".to_string());
-    let version = System::os_version().unwrap_or_default();
-    let arch = std::env::consts::ARCH;
-    let os = if version.is_empty() {
-        format!("{} {}", name, arch)
-    } else {
-        format!("{} {} {}", name, version, arch)
-    };
+fn read_host() -> HostInfo {
     HostInfo {
-        hostname,
-        os,
+        hostname: System::host_name().unwrap_or_else(|| "localhost".to_string()),
         uptime_secs: System::uptime(),
-        device_count,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::insights::tests::nas;
     use ratatui::backend::TestBackend;
+    use ratatui::buffer::Buffer;
+
+    /// Note `path` as changing `rate` times a second.
+    fn touch(app: &App, path: &str, rate: f64, history: Vec<f64>) {
+        let path = PathBuf::from(path);
+        app.hot_files.state.lock().unwrap().activity.insert(
+            path.clone(),
+            collect::hot_files::FileActivity {
+                path,
+                events_per_sec: rate,
+                pending: 0,
+                total_events: 777,
+                last_kind: collect::hot_files::ActivityKind::Modified,
+                last_seen: Instant::now(),
+                pushed: history.len() as u64,
+                history: history.into(),
+            },
+        );
+    }
+
+    /// A machine with trouble, history and files, so every panel has
+    /// something in it.
+    fn busy() -> App {
+        let mut app = nas();
+        app.filesystems[0].used_bytes = 960;
+        app.filesystems[0].avail_bytes = 40;
+        app.devices[1].smart_ok = Some(false);
+        for i in 0..12 {
+            touch(
+                &app,
+                &format!("/srv/data/file-{i}.log"),
+                12.0 - i as f64,
+                vec![3.0; 40],
+            );
+        }
+        let write = collect::processes::Program {
+            write_bps: vec![2e6; 60].into(),
+            pids: vec![1, 2],
+        };
+        app.processes.programs.insert("restic".into(), write);
+        app
+    }
+
+    fn screen(app: &mut App, w: u16, h: u16) -> Buffer {
+        let mut term = Terminal::new(TestBackend::new(w, h)).expect("terminal");
+        term.draw(|f| super::draw(f, app)).expect("draw");
+        term.backend().buffer().clone()
+    }
+
+    fn lines(buf: &Buffer) -> Vec<String> {
+        let w = buf.area.width as usize;
+        let cells: Vec<&str> = buf.content.iter().map(|c| c.symbol()).collect();
+        cells.chunks(w).map(|r| r.concat()).collect()
+    }
+
+    fn text(app: &mut App, w: u16, h: u16) -> String {
+        lines(&screen(app, w, h)).join("\n")
+    }
+
+    fn press(app: &mut App, keys: &str) {
+        for c in keys.chars() {
+            handle_key(app, KeyCode::Char(c));
+        }
+    }
+
+    #[test]
+    fn every_tab_answers_to_its_number() {
+        let mut app = nas();
+        for (key, tab) in [
+            ("2", TabId::Drives),
+            ("3", TabId::Volumes),
+            ("4", TabId::Io),
+            ("5", TabId::Files),
+            ("6", TabId::Insights),
+            ("1", TabId::Overview),
+        ] {
+            press(&mut app, key);
+            assert_eq!(app.active_tab, tab, "{key}");
+        }
+        // There is no seventh tab, and nothing happens on the way to it.
+        for key in ["7", "8", "9"] {
+            press(&mut app, key);
+            assert_eq!(app.active_tab, TabId::Overview, "{key}");
+        }
+    }
+
+    /// Issue #13: left, right, h and l reach every tab from every tab, wrap
+    /// at both ends, and leave each list's selection alone.
+    #[test]
+    fn left_right_cycle_all_tabs_without_moving_selections() {
+        let mut app = busy();
+        app.drive = Some("nvme0n1".into());
+        app.volume = Some("/".into());
+        app.finding = 1;
+        for (key, direction) in [
+            (KeyCode::Right, 1isize),
+            (KeyCode::Left, -1),
+            (KeyCode::Char('l'), 1),
+            (KeyCode::Char('h'), -1),
+        ] {
+            app.active_tab = ALL_TABS[0];
+            for step in 1..=ALL_TABS.len() * 2 {
+                handle_key(&mut app, key);
+                let index = (step as isize * direction).rem_euclid(ALL_TABS.len() as isize);
+                assert_eq!(app.active_tab, ALL_TABS[index as usize], "{key:?} {step}");
+            }
+        }
+        assert_eq!(app.drive.as_deref(), Some("nvme0n1"));
+        assert_eq!(app.volume.as_deref(), Some("/"));
+        assert_eq!((app.finding, app.files.sel), (1, None));
+    }
+
+    #[test]
+    fn up_and_down_move_only_the_list_on_screen() {
+        let mut app = busy();
+        app.active_tab = TabId::Volumes;
+        handle_key(&mut app, KeyCode::Down);
+        assert_eq!(app.volume.as_deref(), Some("/"));
+        assert_eq!((app.drive.as_deref(), app.finding), (None, 0));
+
+        app.active_tab = TabId::Files;
+        let list = files::selectable(&app);
+        handle_key(&mut app, KeyCode::Down);
+        assert_eq!(app.files.sel, Some(list[1].clone()));
+        handle_key(&mut app, KeyCode::End);
+        handle_key(&mut app, KeyCode::Down);
+        assert_eq!(app.files.sel, list.last().cloned());
+        assert_eq!(app.drive, None);
+
+        // The failing drive is first here, whatever order it's found in.
+        app.active_tab = TabId::Drives;
+        handle_key(&mut app, KeyCode::Down);
+        assert!(app.drive.is_some() && app.drive.as_deref() != Some("sdb"));
+        handle_key(&mut app, KeyCode::Up);
+        assert_eq!(app.drive.as_deref(), Some("sdb"));
+    }
+
+    #[test]
+    fn a_selection_stays_on_its_file_when_the_order_changes() {
+        let mut app = nas();
+        touch(&app, "/srv/a.log", 9.0, vec![]);
+        touch(&app, "/srv/b.log", 5.0, vec![]);
+        app.active_tab = TabId::Files;
+        app.refresh_model();
+        let list = files::selectable(&app);
+        app.files.sel = Some(list[1].clone());
+        touch(&app, "/srv/b.log", 50.0, vec![]);
+        app.refresh_model();
+        let list = files::selectable(&app);
+        assert_eq!(files::position(&app, &list), 0);
+    }
+
+    #[test]
+    fn enter_goes_to_the_drive_or_volume_behind_a_finding() {
+        let mut app = busy();
+        app.refresh_model();
+        for i in 0..app.model.findings.len() {
+            app.active_tab = TabId::Overview;
+            app.finding = i;
+            let target = app.model.findings[i].target.clone();
+            handle_key(&mut app, KeyCode::Enter);
+            assert_eq!(app.active_tab, target.tab());
+            match target {
+                Target::Drive(d) | Target::Io(d) => assert_eq!(app.drive, Some(d)),
+                Target::Volume(v) => assert_eq!(app.volume, Some(v)),
+                Target::Volumes => {}
+            }
+        }
+        // From a volume, to the drive under it.
+        app.active_tab = TabId::Volumes;
+        app.volume = Some("/".into());
+        handle_key(&mut app, KeyCode::Enter);
+        assert_eq!(app.active_tab, TabId::Drives);
+        assert_eq!(app.drive.as_deref(), Some("nvme0n1"));
+    }
+
+    #[test]
+    fn the_trouble_is_on_every_screen() {
+        let mut app = busy();
+        for (view, w, h) in [
+            (ViewMode::Full, 150, 42),
+            (ViewMode::Full, 80, 24),
+            (ViewMode::Lite, 80, 24),
+            (ViewMode::Dense, 80, 24),
+            (ViewMode::Dense, 171, 41),
+        ] {
+            app.view = view;
+            for tab in ALL_TABS {
+                app.active_tab = *tab;
+                let out = text(&mut app, w, h);
+                let top: String = out.lines().take(3).collect();
+                assert!(
+                    top.contains("sdb") || top.contains("/srv"),
+                    "{view:?} {tab:?} {w}x{h}:\n{out}"
+                );
+            }
+        }
+    }
+
+    /// Boxes run down to the footer at every size, and the footer is the
+    /// last row.
+    #[test]
+    fn no_tab_leaves_rows_empty_above_the_footer() {
+        for (w, h) in [(80, 24), (100, 30), (145, 42), (171, 41), (200, 60)] {
+            for fixture in [nas as fn() -> App, busy] {
+                let mut app = fixture();
+                for tab in ALL_TABS {
+                    app.active_tab = *tab;
+                    let out = lines(&screen(&mut app, w, h));
+                    // IO has a line of its own under the boxes.
+                    let above = out.len() - if *tab == TabId::Io { 3 } else { 2 };
+                    assert!(
+                        out[above].contains('\u{2570}'),
+                        "{tab:?} {w}x{h}:\n{}",
+                        out.join("\n")
+                    );
+                    assert!(out.last().unwrap().contains("quit"), "{tab:?} {w}x{h}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dense_and_lite_ignore_tab_numbers() {
+        let mut app = busy();
+        app.view = ViewMode::Lite;
+        press(&mut app, "3");
+        assert_eq!((app.active_tab, app.zoomed), (TabId::Overview, None));
+        press(&mut app, "L");
+        assert_eq!(app.view, ViewMode::Full);
+        press(&mut app, "L");
+        assert_eq!(app.view, ViewMode::Lite);
+
+        app.view = ViewMode::Dense;
+        press(&mut app, "4");
+        assert_eq!((app.active_tab, app.zoomed), (TabId::Overview, Some(4)));
+        press(&mut app, "1");
+        assert_eq!(app.zoomed, Some(1), "another number switches box");
+        press(&mut app, "1");
+        assert_eq!(app.zoomed, None);
+    }
+
+    #[test]
+    fn typing_a_filter_takes_every_letter() {
+        for view in [ViewMode::Full, ViewMode::Lite, ViewMode::Dense] {
+            let mut app = busy();
+            app.view = view;
+            let sort = app.files.sort;
+            press(&mut app, "/pqs1V");
+            assert_eq!(app.filter, "pqs1V");
+            assert_eq!((app.live, app.view), (LiveState::Live, view));
+            assert_eq!(app.files.sort, sort);
+            assert!(!app.should_quit);
+            handle_key(&mut app, KeyCode::Esc);
+            assert!(app.filter.is_empty() && !app.filter_input && !app.should_quit);
+        }
+    }
+
+    #[test]
+    fn matches_are_listed_while_the_filter_is_typed() {
+        for view in [ViewMode::Full, ViewMode::Lite, ViewMode::Dense] {
+            let mut app = nas();
+            for n in ["atlas-access.log", "atlas-error.log", "other.db"] {
+                touch(&app, &format!("/srv/{n}"), 3.0, vec![]);
+            }
+            app.view = view;
+            press(&mut app, "/atlas");
+            assert!(app.filter_input, "still typing");
+            let out = text(&mut app, 140, 46);
+            assert!(out.contains("/ atlas"), "{view:?}: the prompt is gone");
+            assert!(out.contains("atlas-access.log"), "{view:?}\n{out}");
+            assert!(out.contains("atlas-error.log"), "{view:?}\n{out}");
+            assert!(!out.contains("other.db"), "{view:?}\n{out}");
+        }
+    }
+
+    #[test]
+    fn esc_closes_one_thing_at_a_time_then_quits() {
+        let mut app = busy();
+        app.view = ViewMode::Dense;
+        app.filter = "file".into();
+        press(&mut app, "6");
+        handle_key(&mut app, KeyCode::Enter);
+        assert!(app.files.detail);
+
+        handle_key(&mut app, KeyCode::Esc);
+        assert!(!app.files.detail && !app.filter.is_empty());
+        handle_key(&mut app, KeyCode::Esc);
+        assert!(app.filter.is_empty() && app.zoomed.is_some());
+        handle_key(&mut app, KeyCode::Esc);
+        assert!(app.zoomed.is_none() && !app.should_quit);
+        handle_key(&mut app, KeyCode::Esc);
+        assert!(app.should_quit);
+    }
+
+    /// Each key a footer offers has to do something on that screen.
+    #[test]
+    fn every_key_in_a_footer_works() {
+        let state = |a: &App| {
+            format!(
+                "{:?} {:?} {:?} {} {:?} {:?} {:?} {} {} {} {} {} {}",
+                a.active_tab,
+                a.view,
+                a.live,
+                a.finding,
+                a.drive,
+                a.volume,
+                a.files,
+                a.raw_open,
+                a.filter_input,
+                a.show_settings,
+                a.show_help,
+                a.smart_refresh_requested,
+                a.io_sort.label(),
+            )
+        };
+        for tab in ALL_TABS {
+            let mut app = busy();
+            app.active_tab = *tab;
+            app.refresh_model();
+            for (key, what) in tabs::keys(&app) {
+                let code = match key {
+                    "\u{2191}\u{2193}" => KeyCode::Down,
+                    "\u{2190}\u{2192}" => KeyCode::Right,
+                    "Enter" => KeyCode::Enter,
+                    k => KeyCode::Char(k.chars().next().unwrap()),
+                };
+                let mut app = busy();
+                app.active_tab = *tab;
+                app.refresh_model();
+                let before = state(&app);
+                handle_key(&mut app, code);
+                assert_ne!(before, state(&app), "{tab:?}: {key} {what}");
+            }
+        }
+    }
+
+    /// A file name is the one string on screen any local user can choose,
+    /// and some people run this as root.
+    #[test]
+    fn hostile_file_names_never_reach_a_cell() {
+        let hostile = "evil\u{1b}[31mRED\u{1b}]0;pwned\u{7}\u{202E}.log";
+        for view in [ViewMode::Full, ViewMode::Lite, ViewMode::Dense] {
+            let mut app = nas();
+            touch(&app, &format!("/srv/{hostile}"), 9.0, vec![]);
+            app.view = view;
+            for tab in ALL_TABS {
+                app.active_tab = *tab;
+                for detail in [false, true] {
+                    app.files.detail = detail;
+                    let buf = screen(&mut app, 170, 44);
+                    assert!(crate::sanitize::is_clean(&buf), "{view:?} {tab:?}");
+                }
+            }
+            app.active_tab = TabId::Files;
+            let out = text(&mut app, 170, 44);
+            assert!(out.contains("evil"), "{view:?} should still show the file");
+        }
+    }
+
+    #[test]
+    fn a_files_graph_follows_its_history() {
+        for view in [ViewMode::Full, ViewMode::Lite, ViewMode::Dense] {
+            let row = |level: f64| {
+                let mut app = nas();
+                touch(&app, "/srv/drawn-row.log", 5.0, vec![level; 300]);
+                app.view = view;
+                app.active_tab = TabId::Files;
+                let all = lines(&screen(&mut app, 170, 44));
+                all.into_iter()
+                    .find(|l| l.contains("drawn-row.log"))
+                    .unwrap_or_default()
+            };
+            let quiet = row(0.0);
+            assert!(!quiet.is_empty(), "{view:?} should draw the row");
+            assert_ne!(quiet, row(150.0), "{view:?} ignored the history");
+        }
+    }
+
+    /// Dense once drew `日本語のファイル名テスト.log` as `日           log`. The
+    /// column after a name starts at the same cell on every row.
+    #[test]
+    fn wide_file_names_keep_the_columns_aligned() {
+        let names = [
+            "plain-name.log",
+            "日本語のファイル名テスト.log",
+            "😀🎉 party.log",
+        ];
+        for view in [ViewMode::Full, ViewMode::Dense, ViewMode::Lite] {
+            let mut app = nas();
+            for n in names {
+                touch(&app, &format!("/srv/{n}"), 777.0, vec![]);
+            }
+            app.view = view;
+            app.active_tab = TabId::Files;
+            let buf = screen(&mut app, 170, 44);
+            let is_777 = |x: u16, y: u16| (0..3).all(|i| buf[(x + i, y)].symbol() == "7");
+            let at: Vec<u16> = (0..buf.area.height)
+                .filter_map(|y| (0..buf.area.width - 3).find(|x| is_777(*x, y)))
+                .collect();
+            assert_eq!(at.len(), 3, "{view:?}: a row lost its rate");
+            assert!(at.windows(2).all(|w| w[0] == w[1]), "{view:?}: {at:?}");
+        }
+    }
+
+    #[test]
+    fn a_drive_nobody_read_is_never_called_good() {
+        let mut app = nas();
+        app.devices[0].smart_ok = None;
+        app.active_tab = TabId::Drives;
+        app.drive = Some("sda".into());
+        let out = text(&mut app, 150, 42);
+        assert!(out.contains("Its health isn't known."), "{out}");
+        assert!(!out.contains("Nothing wrong with this drive"), "{out}");
+    }
 
     #[test]
     fn settings_rows_match_their_action_dispatch() {
@@ -1796,124 +1731,6 @@ mod tests {
         );
         // Leave the global as we found it.
         crate::ui::graph::set_fade(before);
-    }
-
-    /// The bug behind issue #13: Volumes has no selection of its own, but
-    /// Up/Down had no guard at all, so pressing them on Volumes silently
-    /// mutated `selected_device` — the very thing Devices and SMART use —
-    /// and the next visit to either tab looked broken for no visible
-    /// reason. `has_selection` now gates Up/Down to tabs that draw a selection.
-    /// Overview had the same bug: it never draws `selected_device` either.
-    #[test]
-    fn arrows_on_volumes_do_not_corrupt_the_device_picker() {
-        for tab in [TabId::Volumes, TabId::Overview] {
-            let mut app = App::new(TabId::Overview, ViewMode::Full);
-            app.active_tab = tab;
-            let before = app.selected_device;
-            for key in [
-                KeyCode::Up,
-                KeyCode::Down,
-                KeyCode::Char('j'),
-                KeyCode::Char('k'),
-            ] {
-                super::handle_key(&mut app, key);
-            }
-            assert_eq!(
-                app.selected_device, before,
-                "arrows on {tab:?} must not touch the Devices/SMART selection"
-            );
-        }
-    }
-
-    /// Issue #13: ←→ and h/l must reach every tab, including tabs with a
-    /// selection, wrap at both ends, and leave each list's selection alone.
-    #[test]
-    fn left_right_cycle_all_tabs_without_moving_selections() {
-        let mut opts = Options::new(TabId::Overview, ViewMode::Full);
-        opts.watch_roots.clear();
-        let mut app = App::with_options(opts);
-        // Navigation clamps Hot Files to its actual list length. Seed a
-        // valid selection without a live watcher adding machine-dependent
-        // activity (an empty list correctly resets the cursor to zero).
-        {
-            let mut state = app.hot_files.state.lock().unwrap();
-            for i in 0..5 {
-                let path = PathBuf::from(format!("navigation-fixture-{i}"));
-                state.activity.insert(
-                    path.clone(),
-                    collect::hot_files::FileActivity {
-                        path,
-                        events_per_sec: (5 - i) as f64,
-                        total_events: 1,
-                        last_kind: collect::hot_files::ActivityKind::Modified,
-                        last_seen: Instant::now(),
-                        history: Default::default(),
-                        pushed: 0,
-                    },
-                );
-            }
-        }
-        app.selected_device = 2;
-        app.selected_fs = 3;
-        app.hot_selected = 4;
-        let tabs = super::ALL_TABS;
-        for (key, direction) in [
-            (KeyCode::Right, 1isize),
-            (KeyCode::Left, -1),
-            (KeyCode::Char('l'), 1),
-            (KeyCode::Char('h'), -1),
-        ] {
-            app.active_tab = tabs[0];
-            for step in 1..=tabs.len() * 2 {
-                super::handle_key(&mut app, key);
-                let index = (step as isize * direction).rem_euclid(tabs.len() as isize);
-                assert_eq!(app.active_tab, tabs[index as usize], "{key:?}, step {step}");
-                assert_eq!(
-                    (app.selected_device, app.selected_fs, app.hot_selected),
-                    (2, 3, 4),
-                    "tab navigation must preserve selections"
-                );
-            }
-        }
-    }
-
-    /// Hot Files gets its own Up/Down-scrollable selection (issue #13's
-    /// "not up or down in the file list"), while Left/Right cycle tabs.
-    #[test]
-    fn hot_files_up_down_move_its_own_selection() {
-        let mut app = App::new(TabId::Overview, ViewMode::Full);
-        app.active_tab = TabId::Hot;
-        // Give the watcher something to select among.
-        {
-            let mut s = app.hot_files.state.lock().unwrap();
-            for i in 0..5 {
-                s.activity.insert(
-                    std::path::PathBuf::from(format!("/tmp/f{i}")),
-                    crate::collect::hot_files::FileActivity {
-                        path: std::path::PathBuf::from(format!("/tmp/f{i}")),
-                        events_per_sec: (5 - i) as f64,
-                        total_events: 1,
-                        last_kind: crate::collect::hot_files::ActivityKind::Modified,
-                        last_seen: std::time::Instant::now(),
-                        history: std::collections::VecDeque::new(),
-                        pushed: 0,
-                    },
-                );
-            }
-        }
-        assert_eq!(app.hot_selected, 0);
-        super::handle_key(&mut app, KeyCode::Down);
-        assert_eq!(
-            app.hot_selected, 1,
-            "Down should move Hot Files' own cursor"
-        );
-
-        let before_tab = app.active_tab;
-        super::handle_key(&mut app, KeyCode::Right);
-        assert_ne!(
-            app.active_tab, before_tab,
-            "Left/Right cycle tabs from Hot Files"
-        );
     }
 
     /// The overlay is where someone goes to change a setting, so it has to
@@ -1978,6 +1795,7 @@ mod tests {
 
         // Exercise the states that produce the longest values: the
         // widest temperature unit, every theme, and both fade states.
+        let _theme = crate::ui::theme::exclusive_theme("dark");
         for theme in crate::ui::theme::THEME_NAMES {
             crate::ui::theme::set_by_name(theme);
             for unit in [TempUnit::Celsius, TempUnit::Fahrenheit] {
@@ -2040,151 +1858,6 @@ mod tests {
         }
     }
 
-    fn render_all_tabs(width: u16, height: u16) {
-        let backend = TestBackend::new(width, height);
-        let mut term = Terminal::new(backend).expect("terminal");
-        let mut app = App::new(TabId::Overview, ViewMode::Full);
-        for tab in ALL_TABS {
-            app.active_tab = *tab;
-            term.draw(|f| super::draw(f, &mut app)).expect("draw");
-        }
-    }
-
-    /// Draw Lite in every state it can be in, at one size.
-    fn render_lite(width: u16, height: u16) {
-        let backend = TestBackend::new(width, height);
-        let mut term = Terminal::new(backend).expect("terminal");
-        let mut app = App::new(TabId::Overview, ViewMode::Lite);
-        // Give the growth tracker and the file list something to chew
-        // on so the capacity row and table exercise their real paths.
-        app.growth.observe(&app.filesystems);
-
-        for (paused, detail, filter, help) in [
-            (false, false, "", false),
-            (true, false, "", false),
-            (false, true, "", false),
-            (false, false, "log", false),
-            (false, true, "log", false),
-            (false, false, "", true),
-        ] {
-            app.live = if paused {
-                LiveState::Paused
-            } else {
-                LiveState::Live
-            };
-            app.lite.detail_open = detail;
-            app.lite.filter_text = filter.to_string();
-            app.show_help = help;
-            term.draw(|f| super::draw(f, &mut app)).expect("draw");
-        }
-    }
-
-    /// Draw the dense view in every state it can be in, at one size.
-    fn render_dense(width: u16, height: u16) {
-        let backend = TestBackend::new(width, height);
-        let mut term = Terminal::new(backend).expect("terminal");
-        let mut app = App::new(TabId::Overview, ViewMode::Dense);
-        app.growth.observe(&app.filesystems);
-        app.io.sample();
-
-        for (filter, filtering, sort, help) in [
-            ("", false, crate::ui::dense::FileSort::Rate, false),
-            ("", false, crate::ui::dense::FileSort::Total, false),
-            ("", false, crate::ui::dense::FileSort::Name, false),
-            ("log", false, crate::ui::dense::FileSort::Rate, false),
-            ("lo", true, crate::ui::dense::FileSort::Rate, false),
-            ("", false, crate::ui::dense::FileSort::Rate, true),
-        ] {
-            app.dense.filter_text = filter.to_string();
-            app.dense.filter_input = filtering;
-            app.dense.sort = sort;
-            app.show_help = help;
-            term.draw(|f| super::draw(f, &mut app)).expect("draw");
-        }
-    }
-
-    #[test]
-    fn dense_renders_at_the_reference_grid() {
-        // The design grid: 130×44.
-        render_dense(130, 44);
-    }
-
-    #[test]
-    fn dense_renders_across_the_sizes_a_terminal_actually_takes() {
-        // Both sides of every layout threshold, including one column and
-        // one row below each — where a saturating_sub would underflow into
-        // a huge width and a box would try to draw off-screen.
-        for (w, h) in [
-            (crate::ui::dense::MIN_FULL_W, crate::ui::dense::MIN_FULL_H),
-            (
-                crate::ui::dense::MIN_FULL_W - 1,
-                crate::ui::dense::MIN_FULL_H,
-            ),
-            (
-                crate::ui::dense::MIN_FULL_W,
-                crate::ui::dense::MIN_FULL_H - 1,
-            ),
-            (crate::ui::dense::MIN_W, crate::ui::dense::MIN_H),
-            (crate::ui::dense::MIN_W - 1, crate::ui::dense::MIN_H - 1),
-            (200, 60),
-            (400, 100),
-            (80, 24),
-            (100, 30),
-            (60, 16),
-            (20, 6),
-        ] {
-            render_dense(w, h);
-        }
-    }
-
-    #[test]
-    fn dense_key_surface_does_not_leak_into_the_full_tui() {
-        // Same contract as Lite: a stray `3` must not switch a tab the
-        // view doesn't show, and `s` must sort rather than do nothing.
-        let mut app = App::new(TabId::Overview, ViewMode::Dense);
-        super::handle_key(&mut app, KeyCode::Char('3'));
-        assert_eq!(app.active_tab, TabId::Overview);
-        let before = app.dense.sort;
-        super::handle_key(&mut app, KeyCode::Char('s'));
-        assert_ne!(app.dense.sort, before);
-    }
-
-    #[test]
-    fn a_box_number_zooms_it_and_pressing_it_again_restores_the_grid() {
-        use crate::ui::dense::DenseBox;
-
-        let mut app = App::new(TabId::Overview, ViewMode::Dense);
-        assert_eq!(app.dense.zoomed, None);
-
-        super::handle_key(&mut app, KeyCode::Char('4'));
-        assert_eq!(app.dense.zoomed, Some(DenseBox::Volumes));
-
-        // A different digit switches zoom to that box rather than stacking.
-        super::handle_key(&mut app, KeyCode::Char('1'));
-        assert_eq!(app.dense.zoomed, Some(DenseBox::Io));
-
-        // The zoomed box's own key again restores the grid.
-        super::handle_key(&mut app, KeyCode::Char('1'));
-        assert_eq!(app.dense.zoomed, None);
-    }
-
-    #[test]
-    fn esc_clears_zoom_before_it_would_otherwise_quit() {
-        use crate::ui::dense::DenseBox;
-
-        let mut app = App::new(TabId::Overview, ViewMode::Dense);
-        super::handle_key(&mut app, KeyCode::Char('2'));
-        assert_eq!(app.dense.zoomed, Some(DenseBox::Devices));
-
-        super::handle_key(&mut app, KeyCode::Esc);
-        assert_eq!(app.dense.zoomed, None, "Esc should un-zoom first");
-        assert!(!app.should_quit, "and not also quit in the same press");
-
-        // With nothing left to unwind, Esc falls through to quit as usual.
-        super::handle_key(&mut app, KeyCode::Esc);
-        assert!(app.should_quit);
-    }
-
     #[test]
     fn v_cycles_every_view_and_returns_to_where_it_started() {
         // netwatch's convention: one key walks full → lite → dense → full,
@@ -2238,250 +1911,9 @@ mod tests {
         // And the dialog still owns the keyboard while it is open: `s`
         // must not sort the file list behind it.
         app.view = ViewMode::Dense;
-        let sort = app.dense.sort;
+        let sort = app.files.sort;
         super::handle_key(&mut app, KeyCode::Char('s'));
-        assert_eq!(app.dense.sort, sort, "a key leaked past the open dialog");
-    }
-
-    #[test]
-    fn every_key_the_2_0_view_advertises_actually_does_something() {
-        // The view has no footer chrome: its bindings are printed in the box
-        // borders, and a border that advertises a key the handler ignores is
-        // the worst kind of documentation. This pins each one to an
-        // observable effect. It caught `↹ device`, carried over from the
-        // design handoff, which nothing had ever implemented.
-        let fresh = || App::new(TabId::Overview, ViewMode::Dense);
-
-        let mut app = fresh();
-        super::handle_key(&mut app, KeyCode::Char('q'));
-        assert!(app.should_quit, "q");
-
-        let mut app = fresh();
-        super::handle_key(&mut app, KeyCode::Char('/'));
-        assert!(app.dense.filter_input, "/");
-
-        let mut app = fresh();
-        let sort = app.dense.sort;
-        super::handle_key(&mut app, KeyCode::Char('s'));
-        assert_ne!(app.dense.sort, sort, "s");
-
-        let mut app = fresh();
-        super::handle_key(&mut app, KeyCode::Char('V'));
-        assert_ne!(app.view, ViewMode::Dense, "V");
-
-        let mut app = fresh();
-        super::handle_key(&mut app, KeyCode::Char(','));
-        assert!(app.show_settings, ",");
-
-        let mut app = fresh();
-        super::handle_key(&mut app, KeyCode::Char('?'));
-        assert!(app.show_help, "?");
-
-        // ↑↓ only move when there is something to move through, which is
-        // the one case a fresh App can't guarantee — so assert the clamp
-        // instead: they must never leave the selection out of bounds.
-        let mut app = fresh();
-        super::handle_key(&mut app, KeyCode::Down);
-        super::handle_key(&mut app, KeyCode::End);
-        let count = crate::ui::dense::sorted_rows(&app).len();
-        assert!(app.dense.selected < count.max(1), "↑↓ left the list");
-    }
-
-    #[test]
-    fn dense_filter_captures_printable_keys() {
-        // `s` sorts — unless the filter is capturing, in which case it is
-        // just a letter. Getting this order wrong makes the filter
-        // unusable for anything containing an s.
-        let mut app = App::new(TabId::Overview, ViewMode::Dense);
-        super::handle_key(&mut app, KeyCode::Char('/'));
-        let sort = app.dense.sort;
-        for c in "syslog".chars() {
-            super::handle_key(&mut app, KeyCode::Char(c));
-        }
-        assert_eq!(app.dense.filter_text, "syslog");
-        assert_eq!(app.dense.sort, sort, "sort changed while typing a filter");
-        super::handle_key(&mut app, KeyCode::Esc);
-        assert!(app.dense.filter_text.is_empty());
-    }
-
-    #[test]
-    fn dense_esc_unwinds_the_filter_before_it_quits() {
-        let mut app = App::new(TabId::Overview, ViewMode::Dense);
-        app.dense.filter_text = "log".into();
-        super::handle_key(&mut app, KeyCode::Esc);
-        assert!(app.dense.filter_text.is_empty());
-        assert!(!app.should_quit);
-        super::handle_key(&mut app, KeyCode::Esc);
-        assert!(app.should_quit);
-    }
-
-    #[test]
-    fn lite_renders_at_the_reference_grid() {
-        render_lite(crate::ui::lite::GRID_W, crate::ui::lite::GRID_H);
-    }
-
-    #[test]
-    fn lite_renders_on_a_wide_terminal() {
-        // The adaptive layout has to hold at sizes the handoff never
-        // considered — it specified 80×24 and nothing else.
-        render_lite(200, 60);
-    }
-
-    #[test]
-    fn lite_renders_below_its_floor_without_panicking() {
-        // Under 80×24 Lite shows a notice instead of a clipped grid.
-        render_lite(40, 12);
-        render_lite(79, 23);
-    }
-
-    #[test]
-    fn lite_key_surface_does_not_leak_into_the_full_tui() {
-        // Lite binds `L` to leave, `Esc` to unwind, and swallows the
-        // full TUI's tab keys — a stray `3` must not switch tabs
-        // underneath a view that has none.
-        let mut app = App::new(TabId::Overview, ViewMode::Lite);
-        super::handle_key(&mut app, KeyCode::Char('3'));
-        assert_eq!(app.active_tab, TabId::Overview);
-        assert_eq!(app.view, ViewMode::Lite);
-
-        super::handle_key(&mut app, KeyCode::Char('L'));
-        assert_eq!(app.view, ViewMode::Full);
-        super::handle_key(&mut app, KeyCode::Char('L'));
-        assert_eq!(app.view, ViewMode::Lite);
-    }
-
-    #[test]
-    fn lite_filter_captures_printable_keys() {
-        // `/` then `p` must type a `p`, not toggle pause — the filter
-        // has to be checked before any letter binding.
-        let mut app = App::new(TabId::Overview, ViewMode::Lite);
-        super::handle_key(&mut app, KeyCode::Char('/'));
-        super::handle_key(&mut app, KeyCode::Char('p'));
-        super::handle_key(&mut app, KeyCode::Char('q'));
-        assert_eq!(app.lite.filter_text, "pq");
-        assert_eq!(app.live, LiveState::Live, "p must not have paused");
-        assert!(!app.should_quit, "q must not have quit");
-    }
-
-    #[test]
-    fn lite_esc_unwinds_one_layer_at_a_time() {
-        let mut app = App::new(TabId::Overview, ViewMode::Lite);
-        app.lite.filter_text = "log".into();
-        app.lite.detail_open = true;
-
-        super::handle_key(&mut app, KeyCode::Esc);
-        assert!(!app.lite.detail_open, "first Esc closes detail");
-        assert_eq!(app.lite.filter_text, "log", "and leaves the filter");
-
-        super::handle_key(&mut app, KeyCode::Esc);
-        assert!(app.lite.filter_text.is_empty(), "second Esc clears filter");
-        assert!(!app.should_quit, "and still does not quit");
-
-        super::handle_key(&mut app, KeyCode::Esc);
-        assert!(app.should_quit, "third Esc, with nothing open, quits");
-    }
-
-    #[test]
-    fn renders_at_design_size() {
-        render_all_tabs(130, 36);
-    }
-
-    #[test]
-    fn renders_at_minimum_supported_size() {
-        // README declares responsive ≥ 110×30.
-        render_all_tabs(110, 30);
-    }
-
-    #[test]
-    fn renders_at_undersized_terminal_without_panic() {
-        // We don't promise pretty output below the supported floor, only
-        // that we don't panic.
-        render_all_tabs(60, 20);
-    }
-
-    /// A file name is the one string on screen any local user can choose, and
-    /// the SMART tab tells people to run this as root.
-    #[test]
-    fn hostile_file_names_never_reach_a_cell() {
-        let hostile = "evil\u{1b}[31mRED\u{1b}]0;pwned\u{7}\u{202E}.log";
-        for view in [ViewMode::Full, ViewMode::Lite, ViewMode::Dense] {
-            let mut app = App::new(TabId::Hot, view);
-            {
-                let mut state = app.hot_files.state.lock().unwrap();
-                let path = PathBuf::from(format!("/tmp/{hostile}"));
-                state.activity.insert(
-                    path.clone(),
-                    collect::hot_files::FileActivity {
-                        path,
-                        events_per_sec: 9.0,
-                        total_events: 9,
-                        last_kind: collect::hot_files::ActivityKind::Modified,
-                        last_seen: Instant::now(),
-                        history: Default::default(),
-                        pushed: 0,
-                    },
-                );
-            }
-            let mut term = Terminal::new(TestBackend::new(170, 44)).expect("terminal");
-            let tabs: &[TabId] = if view == ViewMode::Full {
-                ALL_TABS
-            } else {
-                &[TabId::Hot]
-            };
-            for tab in tabs {
-                app.active_tab = *tab;
-                let frame = term.draw(|f| super::draw(f, &mut app)).expect("draw");
-                assert!(crate::sanitize::is_clean(frame.buffer), "{view:?} {tab:?}");
-            }
-            app.active_tab = TabId::Hot;
-            let frame = term.draw(|f| super::draw(f, &mut app)).expect("draw");
-            let text: String = frame.buffer.content.iter().map(|c| c.symbol()).collect();
-            assert!(text.contains("evil"), "{view:?} should still show the file");
-        }
-    }
-
-    /// Typing a filter in Dense keeps the matches listed under the prompt.
-    /// It used to draw the prompt and stop, so the box said "1-2 of 2" over
-    /// nothing until Enter.
-    #[test]
-    fn dense_filter_lists_matches_while_typing() {
-        let mut app = App::new(TabId::Hot, ViewMode::Dense);
-        {
-            let mut state = app.hot_files.state.lock().unwrap();
-            for name in ["atlas-access.log", "atlas-error.log", "other.db"] {
-                let path = PathBuf::from(format!("/srv/{name}"));
-                state.activity.insert(
-                    path.clone(),
-                    collect::hot_files::FileActivity {
-                        path,
-                        events_per_sec: 3.0,
-                        total_events: 3,
-                        last_kind: collect::hot_files::ActivityKind::Modified,
-                        last_seen: Instant::now(),
-                        history: Default::default(),
-                        pushed: 0,
-                    },
-                );
-            }
-        }
-        handle_key(&mut app, KeyCode::Char('/'));
-        for c in "atlas".chars() {
-            handle_key(&mut app, KeyCode::Char(c));
-        }
-        assert!(app.dense.filter_input, "still typing");
-        let mut term = Terminal::new(TestBackend::new(140, 46)).expect("terminal");
-        let frame = term.draw(|f| super::draw(f, &mut app)).expect("draw");
-        let text: String = frame.buffer.content.iter().map(|c| c.symbol()).collect();
-        assert!(text.contains("/atlas_"), "the prompt is gone");
-        assert!(
-            text.contains("atlas-access.log"),
-            "matches hidden while typing"
-        );
-        assert!(
-            text.contains("atlas-error.log"),
-            "matches hidden while typing"
-        );
-        assert!(!text.contains("other.db"), "a non-match is listed");
+        assert_eq!(app.files.sort, sort, "a key leaked past the open dialog");
     }
 
     #[test]
@@ -2603,7 +2035,7 @@ mod tests {
             K::Char('3'),
             K::Char('6'),
             K::Esc,
-            K::Char('f'),
+            K::Char('g'),
             K::Tab,
             K::BackTab,
             K::Char('?'),
@@ -2618,7 +2050,7 @@ mod tests {
             ALL_TABS.iter().map(|t| (ViewMode::Full, *t)).collect();
         configs.push((ViewMode::Lite, TabId::Overview));
         configs.push((ViewMode::Dense, TabId::Overview));
-        let mut app = App::new(TabId::Overview, ViewMode::Full);
+        let mut app = busy();
         let mut failures = Vec::new();
         for &(view, tab) in &configs {
             for &w in W {
@@ -2626,8 +2058,11 @@ mod tests {
                     for overlay in 0..3 {
                         app.view = view;
                         app.active_tab = tab;
-                        app.lite = Default::default();
-                        app.dense = Default::default();
+                        app.files = Default::default();
+                        app.filter.clear();
+                        app.filter_input = false;
+                        app.zoomed = None;
+                        app.raw_open = false;
                         app.show_help = overlay == 1;
                         app.show_settings = overlay == 2;
                         let mut term = Terminal::new(TestBackend::new(w, h)).expect("terminal");
@@ -2684,134 +2119,10 @@ mod tests {
         }
         let fits = text(&mut app, FULL_MIN_W, FULL_MIN_H);
         assert!(
-            !fits.contains("too small") && fits.contains("DiskWatch"),
+            !fits.contains("too small") && fits.contains("diskwatch"),
             "{fits}"
         );
         app.view = ViewMode::Lite;
         assert!(!text(&mut app, 30, 10).contains("too small"));
-    }
-
-    /// Lite and Dense build their file rows without history, then fill in
-    /// the rows they draw. A drawn row's sparkline must still follow it.
-    #[test]
-    fn drawn_file_rows_still_get_their_history() {
-        let render = |view: ViewMode, level: f64| -> String {
-            let mut app = App::new(TabId::Hot, view);
-            app.hot_files.wait();
-            {
-                let mut state = app.hot_files.state.lock().unwrap();
-                state.activity.clear();
-                let path = PathBuf::from("/tmp/drawn-row.log");
-                state.activity.insert(
-                    path.clone(),
-                    collect::hot_files::FileActivity {
-                        path,
-                        events_per_sec: 5.0,
-                        total_events: 5,
-                        last_kind: collect::hot_files::ActivityKind::Modified,
-                        last_seen: Instant::now(),
-                        history: std::collections::VecDeque::from(vec![level; 300]),
-                        pushed: 300,
-                    },
-                );
-            }
-            let mut term = Terminal::new(TestBackend::new(170, 44)).expect("terminal");
-            let frame = term.draw(|f| super::draw(f, &mut app)).expect("draw");
-            let w = frame.area.width as usize;
-            let cells: Vec<&str> = frame.buffer.content.iter().map(|c| c.symbol()).collect();
-            cells
-                .chunks(w)
-                .map(|row| row.concat())
-                .find(|line| line.contains("drawn-row.log"))
-                .unwrap_or_default()
-        };
-        for view in [ViewMode::Lite, ViewMode::Dense] {
-            let quiet = render(view, 0.0);
-            let busy = render(view, 150.0);
-            assert!(!quiet.is_empty(), "{view:?} should draw the row");
-            assert_ne!(
-                quiet, busy,
-                "{view:?}: the sparkline ignored the row's history"
-            );
-        }
-    }
-
-    /// The plan review's sample: Dense drew `日本語のファイル名テスト.log` as
-    /// `日           log`, and the Hot tab clipped AGE and KIND. A column after
-    /// the name must start at the same cell on every row.
-    #[test]
-    fn wide_file_names_keep_the_columns_aligned() {
-        let names = [
-            "plain-ascii-name.log",
-            "日本語のファイル名テスト.log",
-            "😀🎉 party.log",
-        ];
-        let column_of_777 = |view: ViewMode| -> Vec<Option<u16>> {
-            let mut app = App::new(TabId::Hot, view);
-            app.hot_files.wait();
-            {
-                let mut state = app.hot_files.state.lock().unwrap();
-                state.activity.clear();
-                for n in names {
-                    let path = PathBuf::from(format!("/tmp/w/{n}"));
-                    state.activity.insert(
-                        path.clone(),
-                        collect::hot_files::FileActivity {
-                            path,
-                            events_per_sec: 3.0,
-                            total_events: 777,
-                            last_kind: collect::hot_files::ActivityKind::Modified,
-                            last_seen: Instant::now(),
-                            history: Default::default(),
-                            pushed: 0,
-                        },
-                    );
-                }
-            }
-            let mut term = Terminal::new(TestBackend::new(170, 44)).expect("terminal");
-            let frame = term.draw(|f| super::draw(f, &mut app)).expect("draw");
-            let buf = frame.buffer;
-            let area = buf.area;
-            names
-                .iter()
-                .map(|n| {
-                    let stem = &n[..n.len() - 4];
-                    let tail: String = stem
-                        .chars()
-                        .rev()
-                        .take(3)
-                        .collect::<Vec<_>>()
-                        .into_iter()
-                        .rev()
-                        .collect();
-                    (0..area.height).find_map(|y| {
-                        // A wide character's second cell is blank; skip it.
-                        let mut line = String::new();
-                        let mut x = 0;
-                        while x < area.width {
-                            let sym = buf[(x, y)].symbol();
-                            line.push_str(sym);
-                            x += unicode_width::UnicodeWidthStr::width(sym).max(1) as u16;
-                        }
-                        if !line.contains(&tail) {
-                            return None;
-                        }
-                        (0..area.width.saturating_sub(3))
-                            .find(|&x| (0..3).all(|i| buf[(x + i, y)].symbol() == "7"))
-                    })
-                })
-                .collect()
-        };
-        for view in [ViewMode::Full, ViewMode::Dense] {
-            let cols = column_of_777(view);
-            assert!(
-                cols.iter().all(|c| c.is_some()),
-                "{view:?}: every row drawn with its total: {cols:?}"
-            );
-            assert!(
-                cols.windows(2).all(|w| w[0] == w[1]),
-                "{view:?}: totals at {cols:?}"
-            );
-        }
     }
 }

@@ -34,7 +34,7 @@
 //! non-goals here: diskwatch's whole premise is that it runs as you,
 //! with no system dependencies.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -72,28 +72,6 @@ impl ProcessTick {
     pub fn total_bps(&self) -> f64 {
         self.read_bps + self.write_bps
     }
-
-    /// `name (pid)`, clipped to `width`. Shared by all three views so a
-    /// process is identified the same way whichever one you are in.
-    ///
-    /// The pid survives clipping and the name gives way: the pid is what
-    /// you type into `kill`, and it is the shorter half.
-    pub fn label(&self, width: usize) -> String {
-        use crate::ui::format::{cells, take_cells};
-        let full = format!("{} ({})", self.name, self.pid);
-        if cells(&full) <= width {
-            return full;
-        }
-        let pid = format!(" ({})", self.pid);
-        let room = width.saturating_sub(cells(&pid) + 1);
-        if room == 0 {
-            // Narrower than the pid itself: the name is gone entirely and
-            // an ellipsis in front of a bare pid is noise.
-            return self.pid.to_string().chars().take(width).collect();
-        }
-        let (name, _) = take_cells(&self.name, room);
-        format!("{name}…{pid}")
-    }
 }
 
 /// How much of the process table we could actually see.
@@ -105,21 +83,38 @@ pub struct Coverage {
     pub hidden: usize,
 }
 
-impl Coverage {
-    pub fn total(&self) -> usize {
-        self.visible + self.hidden
+impl Coverage {}
+
+/// How many one-second readings each program keeps.
+pub const PROGRAM_SECS: usize = 60;
+
+/// A program: every process with the same name, added up.
+#[derive(Debug, Clone, Default)]
+pub struct Program {
+    /// Bytes written per second, newest last, one entry a second.
+    pub write_bps: VecDeque<f64>,
+    pub pids: Vec<u32>,
+}
+
+impl Program {
+    /// Bytes written per second, averaged over the last five seconds:
+    /// buffered writes reach the counters in bursts.
+    pub fn now(&self) -> f64 {
+        let n = self.write_bps.len().min(5);
+        self.write_bps.iter().rev().take(n).sum::<f64>() / n.max(1) as f64
     }
 
-    /// True when we are seeing so little of the box that the Hot Files
-    /// owner column is more misleading than useful, and the tab should
-    /// say why rather than show a mostly-empty column.
-    pub fn is_partial(&self) -> bool {
-        self.hidden > 0
+    /// Bytes written in the last minute.
+    pub fn last_minute(&self) -> f64 {
+        self.write_bps.iter().sum()
     }
 }
 
 #[derive(Default)]
 pub struct ProcessCollector {
+    pub programs: HashMap<String, Program>,
+    /// Entries added to every program's ring so far.
+    pub readings: u64,
     sys: System,
     /// Latest rates, by pid.
     procs: HashMap<u32, ProcessTick>,
@@ -192,6 +187,11 @@ impl ProcessCollector {
             if pid == me {
                 continue;
             }
+            // On Linux sysinfo lists threads too. A process's counters
+            // already include them.
+            if proc.thread_kind().is_some() {
+                continue;
+            }
             // Idle processes stay in. One holding a hot file open is still
             // the answer for that file's PROCESS column; leaving them out
             // left the column blank on every row.
@@ -206,6 +206,32 @@ impl ProcessCollector {
                 },
             );
         }
+        self.add_up_programs();
+    }
+
+    fn add_up_programs(&mut self) {
+        self.readings += 1;
+        let mut now: HashMap<&str, (f64, Vec<u32>)> = HashMap::new();
+        for t in self.procs.values() {
+            let e = now.entry(&t.name).or_default();
+            e.0 += t.write_bps;
+            e.1.push(t.pid);
+        }
+        for (name, (bps, _)) in &now {
+            if *bps > 0.0 && !self.programs.contains_key(*name) {
+                self.programs.insert(name.to_string(), Program::default());
+            }
+        }
+        for (name, program) in &mut self.programs {
+            let (bps, pids) = now.remove(name.as_str()).unwrap_or_default();
+            if program.write_bps.len() == PROGRAM_SECS {
+                program.write_bps.pop_front();
+            }
+            program.write_bps.push_back(bps);
+            program.pids = pids;
+        }
+        // Gone once it has written nothing for a minute.
+        self.programs.retain(|_, p| p.last_minute() > 0.0);
     }
 
     /// Processes holding `path` open, busiest first. Empty when nothing
@@ -234,27 +260,6 @@ impl ProcessCollector {
     /// better answer than a blank column.
     pub fn likely_owner(&self, path: &Path) -> Option<&ProcessTick> {
         self.owners_of(path).into_iter().next()
-    }
-
-    /// Busiest processes by total bytes per second, regardless of path.
-    /// This is the reading that survives when the fd scan misses a
-    /// short-lived writer, so the tab shows it alongside the per-path
-    /// column rather than instead of it.
-    pub fn top(&self, n: usize) -> Vec<ProcessTick> {
-        let mut v: Vec<ProcessTick> = self
-            .procs
-            .values()
-            .filter(|p| p.total_bps() > 0.0)
-            .cloned()
-            .collect();
-        v.sort_by(|a, b| {
-            b.total_bps()
-                .partial_cmp(&a.total_bps())
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| a.pid.cmp(&b.pid))
-        });
-        v.truncate(n);
-        v
     }
 
     pub fn coverage(&self) -> Coverage {
@@ -597,51 +602,6 @@ mod tests {
         );
     }
 
-    /// `top()` is the fallback for writers the fd scan never caught, so
-    /// it must not be restricted to processes that hold an indexed path.
-    #[test]
-    fn top_writers_are_reported_without_any_path_attribution() {
-        let c = collector_with(
-            vec![
-                tick(1, "dd", 0.0, 800_000_000.0),
-                tick(2, "vim", 0.0, 4096.0),
-            ],
-            &[],
-        );
-        let top = c.top(2);
-        assert_eq!(top[0].name, "dd");
-        assert_eq!(top[1].name, "vim");
-    }
-
-    #[test]
-    fn a_label_never_exceeds_the_column_it_was_given() {
-        let long = tick(1234, "systemd-journald-with-a-silly-name", 0.0, 0.0);
-        let short = tick(9, "vim", 0.0, 0.0);
-        for w in 1..40usize {
-            assert!(long.label(w).chars().count() <= w, "long at {w}");
-            assert!(short.label(w).chars().count() <= w, "short at {w}");
-        }
-        // The pid is the half worth keeping, so it survives while there is
-        // room for it at all.
-        assert!(long.label(22).contains("(1234)"));
-        assert_eq!(short.label(20), "vim (9)");
-    }
-
-    #[test]
-    fn coverage_counts_what_we_could_not_read() {
-        let c = Coverage {
-            visible: 125,
-            hidden: 431,
-        };
-        assert_eq!(c.total(), 556);
-        assert!(c.is_partial());
-        assert!(!Coverage {
-            visible: 10,
-            hidden: 0
-        }
-        .is_partial());
-    }
-
     /// Paths with no bearing on Hot Files must stay out of the index —
     /// it is capped, and /proc alone would fill a good part of it.
     #[test]
@@ -739,7 +699,6 @@ mod tests {
         assert!(!c.procs.contains_key(&std::process::id()));
         let idle = c.procs.values().filter(|p| p.total_bps() == 0.0).count();
         assert!(idle > 0, "some process on this machine did no IO");
-        assert!(c.top(usize::MAX).iter().all(|p| p.total_bps() > 0.0));
     }
 
     #[test]
