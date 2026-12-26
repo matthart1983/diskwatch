@@ -22,8 +22,10 @@ pub fn draw(buf: &mut Buffer, area: Rect, app: &App) {
             rest = below;
         }
         if n == 0 && model.drives.len() == 1 {
-            let (box_, below) = kit::top(rest, 8);
-            one_drive(buf, box_, app, &model.drives[0]);
+            let d = &model.drives[0];
+            let note = crate::tabs::drives::reading_note(app, d);
+            let (box_, below) = kit::top(rest, if note.is_some() { 8 } else { 6 });
+            one_drive(buf, box_, app, d, note);
             rest = below;
         } else {
             let want = model.drives.len() as u16 + 3;
@@ -254,7 +256,7 @@ fn drives_box(buf: &mut Buffer, area: Rect, app: &App, wide: bool) {
 
 /// A machine with one drive and nothing wrong: a table of one row would say
 /// little, so its health gets the room.
-fn one_drive(buf: &mut Buffer, area: Rect, app: &App, d: &Drive) {
+fn one_drive(buf: &mut Buffer, area: Rect, app: &App, d: &Drive, note: Option<String>) {
     let r = kit::panel(
         buf,
         area,
@@ -275,8 +277,9 @@ fn one_drive(buf: &mut Buffer, area: Rect, app: &App, d: &Drive) {
         kit::line(buf, at, 1, &[m(*label)], &[]);
         kit::line(buf, at, 2, &[w(value.clone())], &[]);
     }
-    let note = crate::tabs::drives::reading_note(app, d);
-    kit::line(buf, r, 4, &[m(note)], &[]);
+    if let Some(note) = note {
+        kit::line(buf, r, 4, &[m(note)], &[]);
+    }
 }
 
 /// Reads over writes, all drives together. The label rows sit outside the

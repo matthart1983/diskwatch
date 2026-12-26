@@ -871,11 +871,7 @@ pub(crate) mod tests {
         assert_eq!(titles(&app), Vec::<String>::new());
         let v = Model::build(&app).verdict(None);
         assert_eq!(v.parts[0].0, "all good");
-        assert!(
-            v.parts[0].1.starts_with("3 drives healthy"),
-            "{:?}",
-            v.parts
-        );
+        assert_eq!(v.parts[0].1, "3 drives healthy");
     }
 
     #[test]

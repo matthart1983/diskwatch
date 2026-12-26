@@ -5,6 +5,11 @@ Changes from 0.7.1 on. Earlier releases are on the
 
 ## [Unreleased]
 
+- The line at the top is shorter when nothing is wrong: "all good" and how many
+  drives are healthy.
+- The drive panel on Overview no longer explains where its readings come from
+  or how often they are read. It still says why when there is no reading.
+
 ## [0.8.0-rc.1] - 2026-12-25
 
 A release candidate for the redesign. It has been run on Linux only: on

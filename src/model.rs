@@ -280,22 +280,9 @@ impl Model {
             .iter()
             .filter(|d| d.health == DriveHealth::Unknown)
             .collect();
-        let (r, w) = self.total;
-        let disks = if self.drives.len() == 1 {
-            "disk"
-        } else {
-            "disks"
-        };
-        let activity = if r.max(w) < 1e6 {
-            format!("{disks} quiet")
-        } else if w >= r {
-            format!("writing {}", words::rate(w))
-        } else {
-            format!("reading {}", words::rate(r))
-        };
         let healthy = match read {
             0 => String::new(),
-            n => format!("{} healthy, ", words::plural(n, "drive")),
+            n => format!("{} healthy", words::plural(n, "drive")),
         };
         // A drive whose health nobody could read isn't a healthy one. One
         // behind a USB bridge never can be, so it doesn't spoil the line.
@@ -310,7 +297,8 @@ impl Model {
                 parts: vec![(
                     "no problems found".into(),
                     format!(
-                        "{healthy}nothing filling up, {activity}.  Health of {}: {}",
+                        "{healthy}{}Health of {}: {}",
+                        if healthy.is_empty() { "" } else { ".  " },
                         words::list(&names),
                         d.state
                     ),
@@ -319,10 +307,7 @@ impl Model {
         }
         Verdict {
             tone: Tone::Good,
-            parts: vec![(
-                "all good".into(),
-                format!("{healthy}nothing filling up, {activity}"),
-            )],
+            parts: vec![("all good".into(), healthy)],
         }
     }
 }
