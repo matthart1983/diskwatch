@@ -5,7 +5,7 @@
 ## Verdict
 
 The line under the tabs is the same in every view: what is wrong, worst first, or "all
-good" with what that covers. A drive nobody could read is never called healthy. On a tab
+good" with how many drives are healthy. A drive nobody could read is never called healthy. On a tab
 that explains one of the findings, that finding comes first.
 
 ## Dense

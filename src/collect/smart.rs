@@ -183,11 +183,6 @@ impl SmartCollector {
     }
 
     /// True when the last poll of `device` was refused for lack of root.
-    /// Whether smartctl, rather than UDisks, reads this drive.
-    pub fn smartctl_reads(&self, device: &str) -> bool {
-        self.smartctl_available() && !self.from_udisks.iter().any(|d| d == device)
-    }
-
     pub fn needs_root(&self, device: &str) -> bool {
         self.by_device.get(device).is_some_and(|t| t.needs_root)
     }

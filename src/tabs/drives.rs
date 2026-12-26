@@ -5,7 +5,7 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 
 use crate::app::App;
-use crate::collect::smart::{AtaAttr, DriveHealth, SmartTick};
+use crate::collect::smart::{AtaAttr, DriveHealth};
 use crate::collect::{DeviceHistory, DeviceKind};
 use crate::model::{Drive, Tone};
 use crate::tabs::overview::wait_color;
@@ -240,21 +240,9 @@ pub fn facts(app: &App, d: &Drive) -> Vec<(&'static str, String)> {
     v
 }
 
-/// Where the figures come from, or what to do when there are none.
-pub fn reading_note(app: &App, d: &Drive) -> String {
-    let read = d.smart.as_ref().is_some_and(SmartTick::has_reading);
-    if d.health == DriveHealth::Unknown {
-        return why_unread(app, d);
-    }
-    if cfg!(target_os = "linux") && read && !app.smart.smartctl_reads(&d.name) {
-        return "No sudo needed: the temperature comes from the kernel, the rest from UDisks, \
-                which most desktops run."
-            .into();
-    }
-    format!(
-        "Read every {}. r reads it now.",
-        words::span(app.smart_interval_secs as f64)
-    )
+/// Why there are no figures, and what to do about it. `None` when there are.
+pub fn reading_note(app: &App, d: &Drive) -> Option<String> {
+    (d.health == DriveHealth::Unknown).then(|| why_unread(app, d))
 }
 
 fn why_unread(app: &App, d: &Drive) -> String {
