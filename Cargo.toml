@@ -45,7 +45,7 @@ jiff = "1.1"
 # for transparent huge pages, which cost about 50 MB at idle. glibc holds up
 # on its own, so unlike netwatch this isn't the allocator everywhere.
 [target.'cfg(target_env = "musl")'.dependencies]
-mimalloc = { version = "0.1", default-features = false, features = ["no_thp"] }
+mimalloc = { version = "3.7", default-features = false, features = ["no_thp"] }
 
 [profile.release]
 lto = "thin"
